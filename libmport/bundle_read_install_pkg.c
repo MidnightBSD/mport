@@ -106,6 +106,12 @@ int
 mport_bundle_read_install_pkg(mportInstance *mport, mportBundleRead *bundle, mportPackageMeta *pkg,
     /*@null@*/ const char *prev_version)
 {
+	bundle->system = mport->systemTransaction;
+	if (bundle->system) {
+		if (do_actual_install(mport, bundle, pkg) != MPORT_OK)
+			RETURN_CURRENT_ERROR;
+		return mark_complete(mport, pkg);
+	}
 	if (do_pre_install(mport, bundle, pkg) != MPORT_OK) {
 		RETURN_CURRENT_ERROR;
 	}
@@ -258,9 +264,9 @@ get_file_count(mportInstance *mport, char *pkg_name, int *file_total)
 		RETURN_ERROR(MPORT_ERR_FATAL, "pkg_name is null");
 
 	if (mport_db_prepare(mport->db, &count,
-		"SELECT COUNT(*) FROM stub.assets WHERE (type=%i or type=%i or type=%i or type=%i or type=%i or type=%i) AND pkg=%Q",
+		"SELECT COUNT(*) FROM stub.assets WHERE (type=%i or type=%i or type=%i or type=%i or type=%i or type=%i or type=%i) AND pkg=%Q",
 		ASSET_FILE, ASSET_SAMPLE, ASSET_SHELL, ASSET_FILE_OWNER_MODE,
-		ASSET_SAMPLE_OWNER_MODE, ASSET_INFO, pkg_name) != MPORT_OK) {
+		ASSET_SAMPLE_OWNER_MODE, ASSET_INFO, ASSET_CONFIG, pkg_name) != MPORT_OK) {
 		sqlite3_finalize(count);
 		RETURN_CURRENT_ERROR;
 	}
@@ -833,6 +839,31 @@ do_actual_install(mportInstance *mport, mportBundleRead *bundle, mportPackageMet
 			if (mport_run_asset_exec(mport, e->data, cwd, file) != MPORT_OK)
 				goto ERROR;
 			break;
+		case ASSET_CONFIG: {
+			char path[FILENAME_MAX];
+
+			if (e->data == NULL) {
+				SET_ERROR(MPORT_ERR_FATAL, "Configuration asset has no path");
+				goto ERROR;
+			}
+			if (mport_config_path(cwd, e->data, path, sizeof(path)) != MPORT_OK ||
+			    mport_bundle_read_next_entry(bundle, &entry) != MPORT_OK)
+				goto ERROR;
+			if (entry == NULL) {
+				SET_ERROR(MPORT_ERR_FATAL, "Missing configuration payload");
+				goto ERROR;
+			}
+			if (mport_config_install(mport, bundle, entry, pkg->name, path, e, false) !=
+			    MPORT_OK)
+				goto ERROR;
+			if (snprintf(file, sizeof(file), "%s%s", mport->root, path) >=
+			    (int)sizeof(file)) {
+				SET_ERROR(MPORT_ERR_FATAL, "Configuration path is too long");
+				goto ERROR;
+			}
+			(mport->progress_step_cb)(++file_count, file_total, path);
+			break;
+		}
 		case ASSET_FILE_OWNER_MODE:
 			/* FALLS THROUGH */
 		case ASSET_FILE:
@@ -853,7 +884,16 @@ do_actual_install(mportInstance *mport, mportBundleRead *bundle, mportPackageMet
 				goto ERROR;
 			}
 
-			if (e->data[0] == '/') {
+			if (mport->systemTransaction) {
+				char path[FILENAME_MAX];
+				if (mport_config_path(cwd, e->data, path, sizeof(path)) != MPORT_OK)
+					goto ERROR;
+				if (snprintf(file, sizeof(file), "%s%s", mport->root, path) >=
+				    (int)sizeof(file)) {
+					SET_ERROR(MPORT_ERR_FATAL, "System file path is too long");
+					goto ERROR;
+				}
+			} else if (e->data[0] == '/') {
 				(void)snprintf(file, FILENAME_MAX, "%s", e->data);
 			} else {
 				(void)snprintf(
@@ -1190,7 +1230,7 @@ do_actual_install(mportInstance *mport, mportBundleRead *bundle, mportPackageMet
 		}
 		if (e->type == ASSET_FILE || e->type == ASSET_SAMPLE || e->type == ASSET_SHELL ||
 		    e->type == ASSET_FILE_OWNER_MODE || e->type == ASSET_SAMPLE_OWNER_MODE ||
-		    e->type == ASSET_INFO) {
+		    e->type == ASSET_INFO || e->type == ASSET_CONFIG) {
 			/* don't put the root in the database! */
 			if (sqlite3_bind_text(insert, 2, filePtr + strlen(mport->root), -1,
 				SQLITE_STATIC) != SQLITE_OK) {
