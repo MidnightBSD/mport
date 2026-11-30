@@ -804,8 +804,12 @@ is_safe_to_delete_dir(mportInstance *mport, mportPackageMeta *pack,
 		return false;
 	}
 
-	/* Check if the path is a system directory */
-	if (pack->type == MPORT_TYPE_APP && mport_is_system_mtree_dir(asset_path)) {
+	/*
+	 * Never remove a system directory, whatever the package type.  System
+	 * packages will need their own rules for this; until those exist they
+	 * get the same protection as applications.
+	 */
+	if (mport_is_system_mtree_dir(asset_path)) {
 		mport_call_msg_cb(mport, "Skipping removal of system directory: '%s'", path);
 		return false;
 	}
