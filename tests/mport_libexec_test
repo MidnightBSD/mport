@@ -378,6 +378,61 @@ install_accepts_package_without_lang_body()
 		"SELECT quote(lang) FROM packages WHERE pkg='testpkg';"
 }
 
+atf_test_case install_sample_preserves_attributes
+install_sample_preserves_attributes_head()
+{
+	atf_set "descr" "mport.install copies sample ownership and mode and preserves existing configs"
+	atf_set "require.user" "root"
+}
+install_sample_preserves_attributes_body()
+{
+	mkdir -p stage/usr/local/etc croot/tmp croot/var/db/mport croot/usr/local/etc croot/etc
+	printf 'mporttest:*:1234:1235::0:0:mport test:/nonexistent:/sbin/nologin\n' >passwd
+	pwd_mkdb -d croot/etc passwd || atf_fail "could not create test passwd database"
+	printf 'mporttest:*:1235:\n' >croot/etc/group
+
+	printf 'single\n' >stage/usr/local/etc/single.conf.sample
+	printf 'explicit\n' >stage/usr/local/etc/template
+	printf 'plain\n' >stage/usr/local/etc/plain.conf.sample
+	printf 'default\n' >stage/usr/local/etc/local.conf.sample
+	printf 'default\n' >stage/usr/local/etc/dangling.conf.sample
+	chmod 0600 stage/usr/local/etc/plain.conf.sample
+	cat >plist <<'EOF'
+@sample(mporttest,mporttest,640) etc/single.conf.sample
+@sample(mporttest,mporttest,660) etc/template /usr/local/etc/custom/explicit.conf
+@sample etc/plain.conf.sample
+@sample(mporttest,mporttest,640) etc/local.conf.sample
+@sample(mporttest,mporttest,640) etc/dangling.conf.sample etc/dangling.conf
+EOF
+
+	configdir=croot/usr/local/etc
+	printf 'locally edited\n' >"${configdir}/local.conf"
+	chown 2345:2346 "${configdir}/local.conf"
+	chmod 0620 "${configdir}/local.conf"
+	ln -s missing.conf "${configdir}/dangling.conf"
+
+	atf_check -s exit:0 -o ignore -e ignore \
+		"${MPORT_CREATE}" -n testpkg -v 1.0 -o "${PWD}/croot/tmp/testpkg.mport" \
+		-s "${PWD}/stage" -p "${PWD}/plist" -P /usr/local -O misc/testpkg -t misc \
+		-c "test package"
+	atf_check -s exit:0 -o ignore -e empty \
+		"${MPORT_INSTALL}" -O -c "${PWD}/croot" /tmp/testpkg.mport
+
+	atf_check -s exit:0 -o inline:"1234:1235 640\n1234:1235 640\n" \
+		stat -f '%u:%g %OLp' "${configdir}/single.conf.sample" "${configdir}/single.conf"
+	atf_check -s exit:0 -o inline:"1234:1235 660\n" \
+		stat -f '%u:%g %OLp' "${configdir}/custom/explicit.conf"
+	atf_check -s exit:0 -o inline:"0:0 600\n" \
+		stat -f '%u:%g %OLp' "${configdir}/plain.conf"
+	atf_check -s exit:0 -o inline:"single\n" cat "${configdir}/single.conf"
+	atf_check -s exit:0 -o inline:"explicit\n" cat "${configdir}/custom/explicit.conf"
+	atf_check -s exit:0 -o inline:"plain\n" cat "${configdir}/plain.conf"
+	atf_check -s exit:0 -o inline:"2345:2346 620\n" \
+		stat -f '%u:%g %OLp' "${configdir}/local.conf"
+	atf_check -s exit:0 -o inline:"locally edited\n" cat "${configdir}/local.conf"
+	atf_check -s exit:0 -o inline:"missing.conf\n" readlink "${configdir}/dangling.conf"
+}
+
 # a registry with one package, gperf, registered under root/
 setup_gperf_registry()
 {
@@ -712,6 +767,7 @@ atf_init_test_cases()
 	atf_add_test_case delete_ignores_missing_registered_dir
 	atf_add_test_case delete_accepts_registry_row_without_lang
 	atf_add_test_case install_accepts_package_without_lang
+	atf_add_test_case install_sample_preserves_attributes
 	atf_add_test_case merge_combines_packages
 	atf_add_test_case merge_skips_package_without_files
 	atf_add_test_case merge_accepts_merged_bundle
