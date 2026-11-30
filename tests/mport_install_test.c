@@ -36,6 +36,15 @@ static char test_root[PATH_MAX];
 /* A "tag:value" annotation that create_package_message() adds when set. */
 static const char *pkg_annotation;
 
+/* Extra plist lines that create_package_message() appends when set. */
+static const char *pkg_extra_plist;
+
+/*
+ * The directories mport asked kldxref(8) to index, each followed by "|".
+ * posix_spawn() below records them and runs true(1) in place of kldxref.
+ */
+static char kldxref_dirs[1024];
+
 /*
  * The install-time age check asks getlogin(2) and agev_get_age_bracket(3)
  * for the installing user's age.  These definitions interpose on libc and
@@ -97,6 +106,16 @@ posix_spawn(pid_t *restrict pid, const char *restrict path,
 		real_spawn = (int (*)(pid_t *restrict, const char *restrict,
 		    const posix_spawn_file_actions_t *, const posix_spawnattr_t *restrict,
 		    char *const[], char *const[]))dlsym(RTLD_NEXT, "posix_spawn");
+
+	if (strcmp(path, MPORT_CHROOT_BIN) == 0 && argv[1] != NULL && argv[2] != NULL &&
+	    strcmp(argv[2], "/usr/sbin/kldxref") == 0) {
+		char *true_argv[] = { "true", NULL };
+		size_t len = strlen(kldxref_dirs);
+
+		(void)snprintf(kldxref_dirs + len, sizeof(kldxref_dirs) - len, "%s|",
+		    argv[3] == NULL ? "(null)" : argv[3]);
+		return real_spawn(pid, "/usr/bin/true", file_actions, attrp, true_argv, envp);
+	}
 
 	if (strcmp(path, MPORT_SYSRC_BIN) == 0) {
 		char *echo_argv[] = { "echo", (char *)aged_enable, NULL };
@@ -234,8 +253,8 @@ create_package_message(mportInstance *mport, const char *name, const char *versi
 	(void)snprintf(buf, sizeof(buf), "%s/usr/local/share/%s/catalog.mk", stage, name);
 	write_file(buf, "catalog\n");
 
-	(void)snprintf(
-	    plist, sizeof(plist), "share/%s/catalog.mk\n@dir share/%s/emptydir\n", name, name);
+	(void)snprintf(plist, sizeof(plist), "share/%s/catalog.mk\n@dir share/%s/emptydir\n%s",
+	    name, name, pkg_extra_plist == NULL ? "" : pkg_extra_plist);
 	(void)snprintf(buf, sizeof(buf), "%s/plist-%s-%s", test_root, name, version);
 	write_file(buf, plist);
 
@@ -2309,6 +2328,55 @@ ATF_TC_CLEANUP(update_shows_upgrade_messages_for_replaced_version, tc)
 	cleanup_test_root();
 }
 
+/*
+ * @kld runs kldxref(8) on the module directory after install and again after
+ * the module is removed.  The install half used to be skipped because the
+ * post-install asset query left out ASSET_KLD.  kldxref runs chrooted into
+ * the install root, so it gets the path inside the root.
+ */
+ATF_TC_WITH_CLEANUP(kld_runs_kldxref_on_install_and_delete);
+ATF_TC_HEAD(kld_runs_kldxref_on_install_and_delete, tc)
+{
+	atf_tc_set_md_var(tc, "require.user", "root");
+	atf_tc_set_md_var(
+	    tc, "descr", "@kld runs kldxref on the module directory on install and delete");
+}
+ATF_TC_BODY(kld_runs_kldxref_on_install_and_delete, tc)
+{
+	mportInstance *mport;
+	mportPackageMeta **found = NULL;
+	const char *pkgfile;
+
+	(void)tc;
+
+	mport = create_test_instance();
+	pkg_extra_plist = "@kld /boot/modules\n";
+	pkgfile = create_test_package(mport);
+	pkg_extra_plist = NULL;
+
+	kldxref_dirs[0] = '\0';
+	ATF_REQUIRE_MSG(mport_install_primative(mport, pkgfile, NULL, MPORT_EXPLICIT) == MPORT_OK,
+	    "%s", mport_err_string());
+	ATF_REQUIRE_STREQ("/boot/modules|", kldxref_dirs);
+
+	kldxref_dirs[0] = '\0';
+	ATF_REQUIRE_EQ(MPORT_OK, mport_pkgmeta_search_master(mport, &found, "pkg=%Q", PKG_NAME));
+	ATF_REQUIRE(found != NULL && found[0] != NULL);
+	ATF_REQUIRE_MSG(
+	    mport_delete_primative(mport, found[0], 1) == MPORT_OK, "%s", mport_err_string());
+	mport_pkgmeta_vec_free(found);
+	ATF_REQUIRE_STREQ("/boot/modules|", kldxref_dirs);
+
+	mport_instance_free(mport);
+}
+ATF_TC_CLEANUP(kld_runs_kldxref_on_install_and_delete, tc)
+{
+	(void)tc;
+
+	pkg_extra_plist = NULL;
+	cleanup_test_root();
+}
+
 ATF_TP_ADD_TCS(tp)
 {
 	ATF_TP_ADD_TC(tp, install_replaces_previous_os_release);
@@ -2347,6 +2415,7 @@ ATF_TP_ADD_TCS(tp)
 	ATF_TP_ADD_TC(tp, update_upgrades_installed_package);
 	ATF_TP_ADD_TC(tp, update_skips_locked_package);
 	ATF_TP_ADD_TC(tp, update_shows_upgrade_messages_for_replaced_version);
+	ATF_TP_ADD_TC(tp, kld_runs_kldxref_on_install_and_delete);
 
 	return atf_no_error();
 }

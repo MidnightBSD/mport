@@ -653,9 +653,10 @@ mport_bundle_read_get_assetlist(
 		}
 	} else if (state == POSTINSTALL) {
 		if (mport_db_prepare(mport->db, &stmt,
-			"SELECT type,data,checksum,owner,grp,mode FROM stub.assets WHERE pkg=%Q and type in (%d, %d, %d, %d, %d, %d, %d)",
+			"SELECT type,data,checksum,owner,grp,mode FROM stub.assets WHERE pkg=%Q and type in (%d, %d, %d, %d, %d, %d, %d, %d, %d)",
 			pkg->name, ASSET_CWD, ASSET_POSTEXEC, ASSET_LDCONFIG, ASSET_LDCONFIG_LINUX,
-			ASSET_GLIB_SCHEMAS, ASSET_INFO, ASSET_TOUCH) != MPORT_OK) {
+			ASSET_GLIB_SCHEMAS, ASSET_INFO, ASSET_TOUCH, ASSET_KLD,
+			ASSET_DESKTOP_FILE_UTILS) != MPORT_OK) {
 			sqlite3_finalize(stmt);
 			RETURN_CURRENT_ERROR;
 		}
@@ -1667,7 +1668,12 @@ run_postexec(mportInstance *mport, mportPackageMeta *pkg)
 			free(abs_path);
 			break;
 		case ASSET_KLD:
-			if (mport_exec_kldxref(mport, file) != MPORT_OK) {
+			/*
+			 * kldxref runs chrooted into mport->root, so it takes the
+			 * path inside the root, as on delete.
+			 */
+			if (mport_exec_kldxref(mport,
+				e->data == NULL ? NULL : file + strlen(mport->root)) != MPORT_OK) {
 				goto ERROR;
 			}
 			break;
