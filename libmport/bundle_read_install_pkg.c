@@ -84,14 +84,10 @@ static int create_depends(mportInstance *mport, mportPackageMeta *pkg);
 
 static int create_annotations(mportInstance *mport, mportPackageMeta *pkg);
 
-static int create_sample_file(mportInstance *mport, char *cwd, const char *file);
-
 static int create_dir_asset_fd(mportInstance *, const char *, const char *, mode_t, int *);
 static int apply_dir_asset_attrs(int, mportAssetListEntry *, uid_t, gid_t);
 static int insert_autodir_assets(mportInstance *, sqlite3_stmt *, mportPackageMeta *,
     mportAssetList *, mportAssetList *, const char *);
-
-static char **parse_sample(char *input);
 
 static int mark_complete(mportInstance *, mportPackageMeta *);
 
@@ -540,82 +536,80 @@ apply_dir_asset_attrs(int dirfd, mportAssetListEntry *e, uid_t default_uid, gid_
 	return (MPORT_OK);
 }
 
-static char **
-parse_sample(char *input)
-{
-	char **ap, **argv;
-
-	if (input == NULL)
-		return NULL;
-
-	argv = calloc(3, sizeof(char *));
-
-	if (argv == NULL)
-		return NULL;
-
-	for (ap = argv; (*ap = strsep(&input, " \t")) != NULL;) {
-		if (**ap != '\0') {
-			if (++ap >= &argv[3])
-				break;
-		}
-	}
-
-	return argv;
-}
-
 static int
-create_sample_file(mportInstance *mport, char *cwd, const char *file)
+create_sample_file(/*@notnull@*/ /*@observer@*/ const mportInstance *mport,
+    /*@notnull@*/ /*@observer@*/ const char *cwd,
+    /*@notnull@*/ /*@observer@*/ const mportAssetListEntry *asset,
+    /*@notnull@*/ /*@observer@*/ const char *sample, int samplefd)
+/*@requires maxRead(sample) >= 0 @*/
 {
-	char nonSample[FILENAME_MAX * 2];
-	char secondFile[FILENAME_MAX];
-	char *dir;
+	char target[FILENAME_MAX];
+	const char *data = asset->data;
+	const char *dest;
+	/*@only@*/ /*@null@*/ char *dir = NULL;
+	struct stat sb;
+	int len, targetfd, result;
 
-	if (file[0] != '/')
-		(void)snprintf(nonSample, FILENAME_MAX, "%s%s/%s", mport->root, cwd, file);
-	else
-		(void)snprintf(nonSample, FILENAME_MAX * 2, "%s%s", mport->root, file);
+	dest = data + strcspn(data, " \t");
+	dest += strspn(dest, " \t");
+	if (*dest == '\0') {
+		const char *name = strrchr(sample, '/');
+		const char *suffix = strcasestr(name == NULL ? sample : name + 1, ".sample");
 
-	char **fileargv = parse_sample(nonSample);
-
-	if (fileargv[1] != NULL) {
-		if (fileargv[1][0] == '/')
-			(void)snprintf(secondFile, FILENAME_MAX, "%s%s", mport->root, fileargv[1]);
-		else
-			(void)snprintf(
-			    secondFile, FILENAME_MAX, "%s%s/%s", mport->root, cwd, fileargv[1]);
-
-		if (!mport_file_exists(secondFile)) {
-			dir = mport_directory(secondFile);
-			if (dir != NULL) {
-				mport_mkdir(dir);
-				free(dir);
-			}
-
-			if (mport_copy_file(fileargv[0], secondFile) != MPORT_OK)
-				RETURN_CURRENT_ERROR;
-		}
+		if (suffix == NULL)
+			return MPORT_OK;
+		len = snprintf(target, sizeof(target), "%s%.*s", data[0] == '/' ? mport->root : "",
+		    (int)(suffix - sample), sample);
 	} else {
-		/* single file */
-		char *sptr = strcasestr(nonSample, ".sample");
-		if (sptr != NULL) {
-			sptr[0] = '\0'; /* hack off .sample */
-			if (!mport_file_exists(nonSample)) {
-				dir = mport_directory(nonSample);
-				if (dir != NULL) {
-					mport_mkdir(dir);
-					free(dir);
-				}
+		size_t destlen = strcspn(dest, " \t");
 
-				if (mport_copy_file(file, nonSample) != MPORT_OK) {
-					RETURN_CURRENT_ERROR;
-				}
-			}
-		}
+		if (destlen >= sizeof(target))
+			RETURN_ERROR(MPORT_ERR_FATAL, "Sample destination path is too long");
+		if (*dest == '/')
+			len = snprintf(
+			    target, sizeof(target), "%s%.*s", mport->root, (int)destlen, dest);
+		else
+			len = snprintf(target, sizeof(target), "%s%s/%.*s", mport->root, cwd,
+			    (int)destlen, dest);
+	}
+	if (len < 0 || (size_t)len >= sizeof(target))
+		RETURN_ERROR(MPORT_ERR_FATAL, "Sample destination path is too long");
+	if (mport_file_exists(target) != 0)
+		return MPORT_OK;
+
+	/* Read the final metadata after the installer's chown and chmod. */
+	if (samplefd == -1)
+		RETURN_ERRORX(MPORT_ERR_FATAL, "Sample %s is not a regular file", sample);
+	if (fstat(samplefd, &sb) == -1)
+		RETURN_ERRORX(
+		    MPORT_ERR_FATAL, "Unable to stat sample %s: %s", sample, strerror(errno));
+	if (!S_ISREG(sb.st_mode))
+		RETURN_ERRORX(MPORT_ERR_FATAL, "Sample %s is not a regular file", sample);
+
+	dir = mport_directory(target);
+	if (dir != NULL) {
+		(void)mport_mkdir(dir);
+		free(dir);
 	}
 
-	free(fileargv);
+	/* Keep the new file inaccessible until its contents and ownership are set. */
+	targetfd = open(target, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, (mode_t)0);
+	if (targetfd == -1) {
+		if (errno == EEXIST)
+			return MPORT_OK;
+		RETURN_ERRORX(MPORT_ERR_FATAL, "Unable to create %s: %s", target, strerror(errno));
+	}
 
-	return MPORT_OK;
+	result = mport_copy_fd(samplefd, targetfd);
+	if (result == MPORT_OK &&
+	    (fchown(targetfd, sb.st_uid, sb.st_gid) == -1 ||
+		fchmod(targetfd, sb.st_mode & ALLPERMS) == -1))
+		result = SET_ERRORX(
+		    MPORT_ERR_FATAL, "Unable to set attributes on %s: %s", target, strerror(errno));
+	if (result != MPORT_OK)
+		(void)funlinkat(AT_FDCWD, target, targetfd, 0);
+	(void)close(targetfd);
+	return result;
 }
 
 /**
@@ -1150,17 +1144,14 @@ do_actual_install(mportInstance *mport, mportBundleRead *bundle, mportPackageMet
 				}
 			}
 
+			/* for sample files, if we don't have an existing file, make a new one */
+			if ((e->type == ASSET_SAMPLE || e->type == ASSET_SAMPLE_OWNER_MODE) &&
+			    create_sample_file(mport, cwd, e, file, filefd) != MPORT_OK)
+				goto ERROR;
+
 			if (filefd != -1) {
 				close(filefd);
 				filefd = -1;
-			}
-
-			/* for sample files, if we don't have an existing file, make a new one */
-			if ((e->type == ASSET_SAMPLE || e->type == ASSET_SAMPLE_OWNER_MODE) &&
-			    create_sample_file(mport, cwd, e->data) != MPORT_OK) {
-				SET_ERRORX(
-				    MPORT_ERR_FATAL, "Unable to create sample file from %s", file);
-				goto ERROR;
 			}
 
 			(mport->progress_step_cb)(++file_count, file_total, file);
