@@ -146,6 +146,11 @@ void mport_free_vec(void *);
 int mport_decompress_zstd(const char *, const char *);
 int mport_shell_register(const char *);
 int mport_shell_unregister(const char *);
+int mport_shell_unregister_file(const char *, const char *);
+int mport_touch(const char *);
+/*@null@*/ /*@observer@*/ const char *mport_tool_path(
+    /*@null@*/ const char *, const char *, /*@out@*/ char *, size_t);
+int mport_ldconfig_restart(mportInstance *);
 char *mport_str_remove(const char *str, const char ch);
 time_t mport_get_time(void);
 bool mport_check_answer_bool(char *answer);
@@ -365,6 +370,10 @@ int mport_script_run_child(mportInstance *, int, int *, int, const char *);
 #define MPORT_CHROOT_BIN "/usr/sbin/chroot"
 #define MPORT_MAKE_BIN "/usr/bin/make"
 #define MPORT_SYSRC_BIN "/usr/sbin/sysrc"
+#define MPORT_SERVICE_BIN "/usr/sbin/service"
+#define MPORT_KLDLOAD_BIN "/sbin/kldload"
+/* statically linked fallbacks for the above; see mport_tool_path() */
+#define MPORT_RESCUE_DIR "/rescue"
 
 #define MPORT_URL_MAX 512
 

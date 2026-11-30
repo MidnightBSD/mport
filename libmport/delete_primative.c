@@ -439,8 +439,7 @@ mport_delete_primative(mportInstance *mport, mportPackageMeta *pack, int force)
 			}
 			break;
 		case ASSET_LDCONFIG:
-			if (mport_xsystem(mport,
-				"/usr/sbin/service ldconfig restart > /dev/null") != MPORT_OK) {
+			if (mport_ldconfig_restart(mport) != MPORT_OK) {
 				mport_call_msg_cb(
 				    mport, "Could not run ldconfig: %s", mport_err_string());
 			}
@@ -902,8 +901,7 @@ run_unldconfig(mportInstance *mport, mportPackageMeta *pkg)
 
 		switch (type) {
 		case ASSET_LDCONFIG:
-			if (mport_xsystem(mport,
-				"/usr/sbin/service ldconfig restart > /dev/null") != MPORT_OK) {
+			if (mport_ldconfig_restart(mport) != MPORT_OK) {
 				goto UNLDCONFIG_ERROR;
 			}
 			break;
