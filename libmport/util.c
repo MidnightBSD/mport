@@ -886,11 +886,27 @@ int
 mport_exec_kldxref(mportInstance *mport, const char *file)
 {
 	char *argv[3];
+	char buf[FILENAME_MAX];
+	const char *kldxref;
 
 	if (file == NULL)
 		RETURN_ERROR(MPORT_ERR_FATAL, "kldxref path is undefined.");
 
-	argv[0] = "/usr/sbin/kldxref";
+	/*
+	 * No kldxref(8), as in a rescue environment: the modules are in place
+	 * and only the linker hints are stale, so say so and carry on.
+	 */
+	kldxref = mport_tool_path(
+	    mport == NULL ? NULL : mport->root, MPORT_KLDXREF_BIN, buf, sizeof(buf));
+	if (kldxref == NULL) {
+		if (mport != NULL)
+			mport_call_msg_cb(mport,
+			    "%s not found; skipping it. Run \"kldxref %s\" once the system is repaired.",
+			    MPORT_KLDXREF_BIN, file);
+		return (MPORT_OK);
+	}
+
+	argv[0] = (char *)kldxref;
 	argv[1] = (char *)file;
 	argv[2] = NULL;
 

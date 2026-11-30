@@ -1066,8 +1066,19 @@ do_actual_install(mportInstance *mport, mportBundleRead *bundle, mportPackageMet
 							const char *age_groups[] = { "age4p",
 								"age13p", "age16p", "age18p" };
 							const int ages[] = { 4, 13, 16, 18 };
+							char setfacl_buf[FILENAME_MAX];
+							const char *setfacl_bin =
+							    mport_tool_path(NULL, MPORT_SETFACL_BIN,
+								setfacl_buf, sizeof(setfacl_buf));
 
-							for (size_t i = 0;
+							/* no setfacl(1): install without the ACLs
+							 */
+							if (setfacl_bin == NULL)
+								mport_call_msg_cb(mport,
+								    "%s not found; skipping age restriction ACLs on %s",
+								    MPORT_SETFACL_BIN, file);
+
+							for (size_t i = 0; setfacl_bin != NULL &&
 							    i < sizeof(ages) / sizeof(ages[0]);
 							    i++) {
 								if (ages[i] < required_age) {
@@ -1081,15 +1092,14 @@ do_actual_install(mportInstance *mport, mportBundleRead *bundle, mportPackageMet
 									    "g:%s:r-x:deny",
 									    age_groups[i]);
 									char *const zfs_args[] = {
-										"/usr/bin/setfacl",
+										(char *)setfacl_bin,
 										"-m", acl_spec,
 										(char *)file, NULL
 									};
 									if ((ret = posix_spawn(&pid,
-										 "/usr/bin/setfacl",
-										 NULL, NULL,
-										 zfs_args, NULL)) ==
-									    0) {
+										 setfacl_bin, NULL,
+										 NULL, zfs_args,
+										 NULL)) == 0) {
 										waitpid(
 										    pid, &ret, 0);
 									}
@@ -1101,16 +1111,19 @@ do_actual_install(mportInstance *mport, mportBundleRead *bundle, mportPackageMet
 											acl_spec),
 										    "group:%s:---",
 										    age_groups[i]);
-										char *const ufs_args
-										    [] = { "/usr/bin/setfacl",
+										char *const
+										    ufs_args[] = {
+											    (char *)
+												setfacl_bin,
 											    "-m",
 											    acl_spec,
 											    (char *)
 												file,
-											    NULL };
+											    NULL
+										    };
 										if ((ret = posix_spawn(
 											 &pid,
-											 "/usr/bin/setfacl",
+											 setfacl_bin,
 											 NULL, NULL,
 											 ufs_args,
 											 NULL)) ==
