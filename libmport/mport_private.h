@@ -207,6 +207,7 @@ bool mport_allow_old_release_env(void);
 bool mport_pkgmeta_is_stale_release(mportInstance *, const mportPackageMeta *);
 
 /* shared library analysis at package creation (shlib.c) */
+bool mport_is_linux_elf(/*@notnull@*/ /*@observer@*/ const char *, bool in_linux_tree);
 #define MPORT_SHLIB_NATIVE 0
 #define MPORT_SHLIB_COMPAT_32 1
 #define MPORT_SHLIB_LINUX 2
