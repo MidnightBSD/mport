@@ -48,6 +48,57 @@ check_fake_succeeds_body()
 		-p /usr/local
 }
 
+atf_test_case check_fake_skips_linux_ldd
+check_fake_skips_linux_ldd_head()
+{
+	atf_set "descr" "mport.check-fake skips native ldd for Linux ELF files only"
+	atf_set "require.progs" "brandelf objcopy"
+}
+check_fake_skips_linux_ldd_body()
+{
+	mkdir -p root/compat/linux/usr/lib root/usr/local/lib bin
+
+	# RPM shared objects can have a System V header and no ABI note.
+	linux_tree=root/compat/linux/usr/lib
+	local_tree=root/usr/local/lib
+	objcopy --remove-section=.note.tag /usr/bin/true "${linux_tree}/linux-sysv"
+	brandelf -t SVR4 "${linux_tree}/linux-sysv"
+	cp "${linux_tree}/linux-sysv" "${local_tree}/linux-branded"
+	brandelf -t Linux "${local_tree}/linux-branded"
+	cp "${linux_tree}/linux-sysv" "${local_tree}/unknown-sysv"
+	cp /usr/bin/true "${linux_tree}/native-noted"
+	brandelf -t SVR4 "${linux_tree}/native-noted"
+	chmod +x "${linux_tree}/linux-sysv" "${local_tree}/linux-branded" \
+		"${local_tree}/unknown-sysv" "${linux_tree}/native-noted"
+
+	# This logs each invocation without loading any of the ELF fixtures.
+	cat >bin/ldd <<'EOF'
+#!/bin/sh
+printf '%s\n' "${1##*/}" >>ldd.log
+exit 0
+EOF
+	chmod +x bin/ldd
+
+	cat >plist <<'EOF'
+@cwd /compat/linux
+usr/lib/linux-sysv
+usr/lib/native-noted
+@cwd /usr/local
+lib/linux-branded
+lib/unknown-sysv
+EOF
+	atf_check -s exit:0 -o match:"Fake succeeded" -e empty \
+		env PATH="${PWD}/bin:${PATH}" "${MPORT_CHECK_FAKE}" \
+		-f "${PWD}/plist" -d "${PWD}/root" -p /usr/local
+	atf_check -s exit:0 -o inline:"native-noted\nunknown-sysv\n" cat ldd.log
+
+	# Linux ELF files still receive the staging-path check.
+	printf '\n%s\n' "${PWD}/root" >>"${local_tree}/linux-branded"
+	atf_check -s exit:1 -o match:"lib/linux-branded contains the fake destdir" -e empty \
+		env PATH="${PWD}/bin:${PATH}" "${MPORT_CHECK_FAKE}" \
+		-f "${PWD}/plist" -d "${PWD}/root" -p /usr/local
+}
+
 atf_test_case check_fake_reports_missing_file
 check_fake_reports_missing_file_head()
 {
@@ -751,6 +802,7 @@ atf_init_test_cases()
 	atf_add_test_case version_cmp_orders_versions
 	atf_add_test_case version_cmp_requires_two_args
 	atf_add_test_case check_fake_succeeds
+	atf_add_test_case check_fake_skips_linux_ldd
 	atf_add_test_case check_fake_reports_missing_file
 	atf_add_test_case check_fake_continues_after_dir
 	atf_add_test_case check_fake_cwd_rebases_following_entries
