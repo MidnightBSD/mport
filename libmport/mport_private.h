@@ -372,6 +372,8 @@ int mport_script_run_child(mportInstance *, int, int *, int, const char *);
 #define MPORT_SYSRC_BIN "/usr/sbin/sysrc"
 #define MPORT_SERVICE_BIN "/usr/sbin/service"
 #define MPORT_KLDLOAD_BIN "/sbin/kldload"
+#define MPORT_KLDXREF_BIN "/usr/sbin/kldxref"
+#define MPORT_SETFACL_BIN "/bin/setfacl"
 /* statically linked fallbacks for the above; see mport_tool_path() */
 #define MPORT_RESCUE_DIR "/rescue"
 

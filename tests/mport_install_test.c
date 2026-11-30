@@ -2353,6 +2353,10 @@ ATF_TC_BODY(kld_runs_kldxref_on_install_and_delete, tc)
 	(void)tc;
 
 	mport = create_test_instance();
+	/* kldxref is looked up inside the root it will be chrooted into */
+	ATF_REQUIRE_EQ(0, mkdir(test_path("/usr/sbin"), 0755));
+	write_file(test_path("/usr/sbin/kldxref"), "#!/bin/sh\n");
+	ATF_REQUIRE_EQ(0, chmod(test_path("/usr/sbin/kldxref"), 0755));
 	pkg_extra_plist = "@kld /boot/modules\n";
 	pkgfile = create_test_package(mport);
 	pkg_extra_plist = NULL;
@@ -2373,6 +2377,61 @@ ATF_TC_BODY(kld_runs_kldxref_on_install_and_delete, tc)
 	mport_instance_free(mport);
 }
 ATF_TC_CLEANUP(kld_runs_kldxref_on_install_and_delete, tc)
+{
+	(void)tc;
+
+	pkg_extra_plist = NULL;
+	cleanup_test_root();
+}
+
+/*
+ * A tree without kldxref(8) -- a rescue environment -- still installs and
+ * removes a package with kernel modules; the hints are just left stale and
+ * the user is told how to rebuild them.
+ */
+ATF_TC_WITH_CLEANUP(kld_without_kldxref_is_skipped);
+ATF_TC_HEAD(kld_without_kldxref_is_skipped, tc)
+{
+	atf_tc_set_md_var(tc, "require.user", "root");
+	atf_tc_set_md_var(tc, "descr", "@kld is skipped with a message when kldxref is missing");
+}
+ATF_TC_BODY(kld_without_kldxref_is_skipped, tc)
+{
+	mportInstance *mport;
+	mportPackageMeta **found = NULL;
+	const char *pkgfile;
+
+	(void)tc;
+
+	mport = create_test_instance();
+	pkg_extra_plist = "@kld /boot/modules\n";
+	pkgfile = create_test_package(mport);
+	pkg_extra_plist = NULL;
+
+	kldxref_dirs[0] = '\0';
+	shown_messages[0] = '\0';
+	mport->msg_cb = capture_message;
+	ATF_REQUIRE_MSG(mport_install_primative(mport, pkgfile, NULL, MPORT_EXPLICIT) == MPORT_OK,
+	    "%s", mport_err_string());
+	ATF_REQUIRE_STREQ("", kldxref_dirs);
+	ATF_REQUIRE_MSG(strstr(shown_messages, "/usr/sbin/kldxref not found; skipping it") != NULL,
+	    "%s", shown_messages);
+	ATF_REQUIRE_EQ(1, count_pkg(mport, PKG_NAME));
+
+	shown_messages[0] = '\0';
+	ATF_REQUIRE_EQ(MPORT_OK, mport_pkgmeta_search_master(mport, &found, "pkg=%Q", PKG_NAME));
+	ATF_REQUIRE(found != NULL && found[0] != NULL);
+	ATF_REQUIRE_MSG(
+	    mport_delete_primative(mport, found[0], 1) == MPORT_OK, "%s", mport_err_string());
+	mport_pkgmeta_vec_free(found);
+	ATF_REQUIRE_STREQ("", kldxref_dirs);
+	ATF_REQUIRE_MSG(strstr(shown_messages, "/usr/sbin/kldxref not found; skipping it") != NULL,
+	    "%s", shown_messages);
+	ATF_REQUIRE_EQ(0, count_pkg(mport, PKG_NAME));
+
+	mport_instance_free(mport);
+}
+ATF_TC_CLEANUP(kld_without_kldxref_is_skipped, tc)
 {
 	(void)tc;
 
@@ -2575,6 +2634,7 @@ ATF_TP_ADD_TCS(tp)
 	ATF_TP_ADD_TC(tp, update_skips_locked_package);
 	ATF_TP_ADD_TC(tp, update_shows_upgrade_messages_for_replaced_version);
 	ATF_TP_ADD_TC(tp, kld_runs_kldxref_on_install_and_delete);
+	ATF_TP_ADD_TC(tp, kld_without_kldxref_is_skipped);
 	ATF_TP_ADD_TC(tp, install_records_system_type);
 	ATF_TP_ADD_TC(tp, install_records_app_type);
 	ATF_TP_ADD_TC(tp, update_keeps_system_type);
