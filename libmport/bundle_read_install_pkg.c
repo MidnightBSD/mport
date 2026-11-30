@@ -1602,22 +1602,30 @@ run_postexec(mportInstance *mport, mportPackageMeta *pkg)
 				goto ERROR;
 			break;
 		case ASSET_LDCONFIG:
-			if (mport_xsystem(mport,
-				"/usr/sbin/service ldconfig restart > /dev/null") != MPORT_OK) {
+			if (mport_ldconfig_restart(mport) != MPORT_OK) {
 				goto ERROR;
 			}
 			break;
 		case ASSET_LDCONFIG_LINUX:
 			if (!is_linux_module_loaded()) {
+				char kldload_buf[FILENAME_MAX];
+				const char *kldload = mport_tool_path(mport->root,
+				    MPORT_KLDLOAD_BIN, kldload_buf, sizeof(kldload_buf));
+
+				if (kldload == NULL) {
+					SET_ERRORX(
+					    MPORT_ERR_FATAL, "%s not found", MPORT_KLDLOAD_BIN);
+					goto ERROR;
+				}
 				/* load the linux module */
 				mport_call_msg_cb(mport,
 				    "Loading Linux kernel module.  To make this permanent, follow instructions in man LINUX(4)");
 #if defined(__amd64__) || defined(__aarch64__)
-				if (mport_xsystem(mport, "/sbin/kldload linux64") != MPORT_OK) {
+				if (mport_xsystem(mport, "%s linux64", kldload) != MPORT_OK) {
 					goto ERROR;
 				}
 #elif defined(__i386__)
-				if (mport_xsystem(mport, "/sbin/kldload linux") != MPORT_OK) {
+				if (mport_xsystem(mport, "%s linux", kldload) != MPORT_OK) {
 					goto ERROR;
 				}
 #endif
@@ -1677,9 +1685,10 @@ run_postexec(mportInstance *mport, mportPackageMeta *pkg)
 			}
 			break;
 		case ASSET_TOUCH:
-			if (mport_xsystem(mport, "/usr/bin/touch %s", file) != MPORT_OK) {
+			if (mport_touch(file) != MPORT_OK) {
 				goto ERROR;
 			}
+			break;
 		default:
 			/* do nothing */
 			break;
@@ -1712,39 +1721,47 @@ static int
 run_mtree(mportInstance *mport, mportBundleRead *bundle, mportPackageMeta *pkg)
 {
 	char file[FILENAME_MAX];
+	char mtree_buf[FILENAME_MAX];
+	const char *mtree_bin;
 	int ret;
 	pid_t pid;
 
 	(void)snprintf(file, FILENAME_MAX, "%s/%s/%s-%s/%s", bundle->tmpdir, MPORT_STUB_INFRA_DIR,
 	    pkg->name, pkg->version, MPORT_MTREE_FILE);
 
-	char *const args[] = { MPORT_MTREE_BIN, "-U", "-f", file, "-d", "-e", "-p", pkg->prefix,
+	if (!mport_file_exists(file))
+		return (MPORT_OK);
+
+	/* no mtree(8), as in a rescue environment: carry on without it */
+	mtree_bin = mport_tool_path(NULL, MPORT_MTREE_BIN, mtree_buf, sizeof(mtree_buf));
+	if (mtree_bin == NULL) {
+		mport_call_msg_cb(mport, "%s not found; skipping mtree for %s-%s", MPORT_MTREE_BIN,
+		    pkg->name, pkg->version);
+		return (MPORT_OK);
+	}
+
+	char *const args[] = { (char *)mtree_bin, "-U", "-f", file, "-d", "-e", "-p", pkg->prefix,
 		NULL };
 	char *const envp[] = { NULL };
 
-	if (mport_file_exists(file)) {
-		ret = posix_spawn(&pid, MPORT_MTREE_BIN, NULL, NULL, args, envp);
+	ret = posix_spawn(&pid, mtree_bin, NULL, NULL, args, envp);
 
-		if (ret == 0) {
-			int status;
-			if (waitpid(pid, &status, 0) == -1) {
+	if (ret == 0) {
+		int status;
+		if (waitpid(pid, &status, 0) == -1) {
+			RETURN_ERRORX(MPORT_ERR_FATAL, "waitpid failed: %s", strerror(errno));
+		}
+		if (WIFEXITED(status)) {
+			ret = WEXITSTATUS(status);
+			if (ret != 0) {
 				RETURN_ERRORX(
-				    MPORT_ERR_FATAL, "waitpid failed: %s", strerror(errno));
-			}
-			if (WIFEXITED(status)) {
-				ret = WEXITSTATUS(status);
-				if (ret != 0) {
-					RETURN_ERRORX(MPORT_ERR_FATAL, "%s returned non-zero: %i",
-					    MPORT_MTREE_BIN, ret);
-				}
-			} else {
-				RETURN_ERRORX(
-				    MPORT_ERR_FATAL, "%s terminated abnormally", MPORT_MTREE_BIN);
+				    MPORT_ERR_FATAL, "%s returned non-zero: %i", mtree_bin, ret);
 			}
 		} else {
-			RETURN_ERRORX(
-			    MPORT_ERR_FATAL, "%s returned non-zero: %i", MPORT_MTREE_BIN, ret);
+			RETURN_ERRORX(MPORT_ERR_FATAL, "%s terminated abnormally", mtree_bin);
 		}
+	} else {
+		RETURN_ERRORX(MPORT_ERR_FATAL, "%s returned non-zero: %i", mtree_bin, ret);
 	}
 
 	return (MPORT_OK);
