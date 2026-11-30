@@ -43,8 +43,6 @@
 #include <mport_private.h>
 #include <libutil.h>
 
-#define MPORT_TOOLS_PATH "/usr/libexec/"
-
 static void usage(void);
 
 /*
@@ -615,11 +613,10 @@ main(int argc, char *argv[])
 			resultCode = audit(mport, rflag > 0);
 		}
 	} else if (!strcmp(cmd, "locks")) {
-		asprintf(&buf, "%s%s", MPORT_TOOLS_PATH, "mport.list");
-		flag = strdup("-l");
-		resultCode = execl(buf, "mport.list", flag, (char *)0);
-		free(flag);
-		free(buf);
+		/* in-process, so it works without /usr/libexec (rescue) and honors -c */
+		mportListPrint opts = { .locks = true };
+
+		resultCode = mport_list_print(mport, &opts);
 	} else if (!strcmp(cmd, "import")) {
 		if (argc > 1) {
 			loadIndex(mport);
