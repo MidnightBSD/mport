@@ -502,6 +502,53 @@ setup_gperf_registry()
 		"INSERT INTO assets (pkg, type, data, checksum, owner, grp, mode) VALUES ('gperf', 24, '/usr/local/share/licenses/gperf-3.1', NULL, NULL, NULL, NULL);"
 }
 
+atf_test_case install_records_package_type
+install_records_package_type_head()
+{
+	atf_set "descr" "mport.install registers the package type recorded by mport.create -T"
+	atf_set "require.user" "root"
+	atf_set "require.progs" "sqlite3"
+}
+install_records_package_type_body()
+{
+	setup_fake_tree
+	mkdir -p croot/tmp croot/var/db/mport croot/usr/local
+	atf_check -s exit:0 -o ignore -e ignore \
+		"${MPORT_CREATE}" -n testpkg -v 1.0 -o "${PWD}/croot/tmp/testpkg-1.0.mport" \
+		-s "${PWD}/root" -p "${PWD}/plist" -P /usr/local -O misc/testpkg -t misc \
+		-c "test package" -T system
+
+	atf_check -s exit:0 -o ignore -e empty \
+		"${MPORT_INSTALL}" -O -c "${PWD}/croot" /tmp/testpkg-1.0.mport
+	atf_check -s exit:0 -o inline:"1\n" -e empty \
+		sqlite3 croot/var/db/mport/master.db \
+		"SELECT type FROM packages WHERE pkg='testpkg';"
+}
+
+atf_test_case list_filters_by_type
+list_filters_by_type_head()
+{
+	atf_set "descr" "mport.list -t lists only packages of the given type"
+	atf_set "require.user" "root"
+	atf_set "require.progs" "sqlite3"
+}
+list_filters_by_type_body()
+{
+	setup_gperf_registry
+	sqlite3 root/var/db/mport/master.db \
+		"INSERT INTO packages (pkg, version, origin, prefix, lang, options, status, comment, os_release, cpe, locked, deprecated, expiration_date, no_provide_shlib, flavor, automatic, install_date, type, flatsize) VALUES ('osbase', '4.1', 'base/osbase', '/', '', '', 'clean', '', '4.1', '', 0, '', 0, 0, '', 0, 0, 1, 0);"
+
+	# the trailing empty line is the progress-free callback's
+	atf_check -s exit:0 -o inline:"osbase\n\n" -e empty \
+		"${MPORT_LIST}" -c "${PWD}/root" -q -t system
+	atf_check -s exit:0 -o inline:"gperf\n\n" -e empty \
+		"${MPORT_LIST}" -c "${PWD}/root" -q -t app
+	atf_check -s exit:0 -o inline:"gperf\nosbase\n\n" -e empty \
+		"${MPORT_LIST}" -c "${PWD}/root" -q
+	atf_check -s exit:2 -o empty -e match:"Invalid package type" \
+		"${MPORT_LIST}" -c "${PWD}/root" -q -t System
+}
+
 atf_test_case merge_combines_packages
 merge_combines_packages_head()
 {
@@ -530,6 +577,27 @@ merge_combines_packages_body()
 	atf_check -s exit:0 test "${a}" -lt "${b}"
 	# the bundle is built under a temporary name and renamed into place
 	atf_check -s exit:0 -o inline:"out.mport\n" sh -c "ls croot | grep '^out\.mport'"
+}
+
+atf_test_case merge_preserves_package_type
+merge_preserves_package_type_head()
+{
+	atf_set "descr" "mport.merge keeps each input package's type"
+	atf_set "require.user" "root"
+	atf_set "require.progs" "sqlite3"
+}
+merge_preserves_package_type_body()
+{
+	setup_merge_tree
+	make_merge_pkg pkga share/pkga/f -T system
+	make_merge_pkg pkgb share/pkgb/f
+
+	atf_check -s exit:0 -o empty -e empty \
+		env TMPDIR=/tmp "${MPORT_MERGE}" -c "${PWD}/croot" -o /out.mport \
+		/pkga.mport /pkgb.mport
+	atf_check -s exit:0 tar -xf croot/out.mport +CONTENTS.db
+	atf_check -s exit:0 -o inline:"pkga|1\npkgb|0\n" -e empty \
+		sqlite3 +CONTENTS.db "SELECT pkg, type FROM packages ORDER BY pkg;"
 }
 
 atf_test_case merge_skips_package_without_files
@@ -820,7 +888,10 @@ atf_init_test_cases()
 	atf_add_test_case delete_accepts_registry_row_without_lang
 	atf_add_test_case install_accepts_package_without_lang
 	atf_add_test_case install_sample_preserves_attributes
+	atf_add_test_case install_records_package_type
+	atf_add_test_case list_filters_by_type
 	atf_add_test_case merge_combines_packages
+	atf_add_test_case merge_preserves_package_type
 	atf_add_test_case merge_skips_package_without_files
 	atf_add_test_case merge_accepts_merged_bundle
 	atf_add_test_case merge_skips_identical_bundle

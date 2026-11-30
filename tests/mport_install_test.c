@@ -39,6 +39,9 @@ static const char *pkg_annotation;
 /* Extra plist lines that create_package_message() appends when set. */
 static const char *pkg_extra_plist;
 
+/* The package type create_package_message() records; MPORT_TYPE_APP unless set. */
+static mportType pkg_type = MPORT_TYPE_APP;
+
 /*
  * The directories mport asked kldxref(8) to index, each followed by "|".
  * posix_spawn() below records them and runs true(1) in place of kldxref.
@@ -274,7 +277,7 @@ create_package_message(mportInstance *mport, const char *name, const char *versi
 	pack->origin = strdup(buf);
 	pack->lang = strdup("");
 	pack->comment = strdup("test package");
-	pack->type = MPORT_TYPE_APP;
+	pack->type = pkg_type;
 
 	extra = mport_createextras_new();
 	ATF_REQUIRE(extra != NULL);
@@ -2377,6 +2380,162 @@ ATF_TC_CLEANUP(kld_runs_kldxref_on_install_and_delete, tc)
 	cleanup_test_root();
 }
 
+/* Number of registry rows for a package by name that have the given type. */
+static int
+count_pkg_of_type(mportInstance *mport, const char *name, mportType type)
+{
+	int count = -1;
+
+	ATF_REQUIRE_EQ(MPORT_OK,
+	    mport_db_count(mport->db, &count,
+		"SELECT COUNT(*) FROM packages WHERE pkg=%Q AND type=%d", name, (int)type));
+
+	return count;
+}
+
+/* The package type in a bundle is registered on install, not reset to app. */
+ATF_TC_WITH_CLEANUP(install_records_system_type);
+ATF_TC_HEAD(install_records_system_type, tc)
+{
+	atf_tc_set_md_var(tc, "require.user", "root");
+	atf_tc_set_md_var(tc, "descr", "installing a system package registers type system");
+}
+ATF_TC_BODY(install_records_system_type, tc)
+{
+	mportInstance *mport;
+	mportPackageMeta **found = NULL;
+	const char *pkgfile;
+
+	(void)tc;
+
+	mport = create_test_instance();
+	pkg_type = MPORT_TYPE_SYSTEM;
+	pkgfile = create_test_package(mport);
+
+	ATF_REQUIRE_MSG(mport_install_primative(mport, pkgfile, NULL, MPORT_EXPLICIT) == MPORT_OK,
+	    "%s", mport_err_string());
+	ATF_REQUIRE_EQ(1, count_pkg_of_type(mport, PKG_NAME, MPORT_TYPE_SYSTEM));
+
+	ATF_REQUIRE_EQ(MPORT_OK, mport_pkgmeta_search_master(mport, &found, "pkg=%Q", PKG_NAME));
+	ATF_REQUIRE(found != NULL && found[0] != NULL);
+	ATF_REQUIRE_EQ(MPORT_TYPE_SYSTEM, found[0]->type);
+	mport_pkgmeta_vec_free(found);
+
+	mport_instance_free(mport);
+}
+ATF_TC_CLEANUP(install_records_system_type, tc)
+{
+	(void)tc;
+
+	cleanup_test_root();
+}
+
+/* An app package stays registered as an app. */
+ATF_TC_WITH_CLEANUP(install_records_app_type);
+ATF_TC_HEAD(install_records_app_type, tc)
+{
+	atf_tc_set_md_var(tc, "require.user", "root");
+	atf_tc_set_md_var(tc, "descr", "installing an app package registers type app");
+}
+ATF_TC_BODY(install_records_app_type, tc)
+{
+	mportInstance *mport;
+	const char *pkgfile;
+
+	(void)tc;
+
+	mport = create_test_instance();
+	pkgfile = create_test_package(mport);
+
+	ATF_REQUIRE_MSG(mport_install_primative(mport, pkgfile, NULL, MPORT_EXPLICIT) == MPORT_OK,
+	    "%s", mport_err_string());
+	ATF_REQUIRE_EQ(1, count_pkg_of_type(mport, PKG_NAME, MPORT_TYPE_APP));
+
+	mport_instance_free(mport);
+}
+ATF_TC_CLEANUP(install_records_app_type, tc)
+{
+	(void)tc;
+
+	cleanup_test_root();
+}
+
+/* Updating a system package keeps it registered as a system package. */
+ATF_TC_WITH_CLEANUP(update_keeps_system_type);
+ATF_TC_HEAD(update_keeps_system_type, tc)
+{
+	atf_tc_set_md_var(tc, "require.user", "root");
+	atf_tc_set_md_var(tc, "descr", "mport_update_primative keeps the system package type");
+}
+ATF_TC_BODY(update_keeps_system_type, tc)
+{
+	mportInstance *mport;
+	const char *oldfile;
+	const char *newfile;
+
+	(void)tc;
+
+	mport = create_test_instance();
+	pkg_type = MPORT_TYPE_SYSTEM;
+	oldfile = create_package_version(mport, PKG_NAME, "1.0", NULL);
+	newfile = create_package_version(mport, PKG_NAME, "2.0", NULL);
+
+	ATF_REQUIRE_MSG(mport_install_primative(mport, oldfile, NULL, MPORT_EXPLICIT) == MPORT_OK,
+	    "%s", mport_err_string());
+	ATF_REQUIRE_MSG(
+	    mport_update_primative(mport, newfile) == MPORT_OK, "%s", mport_err_string());
+	ATF_REQUIRE_STREQ("2.0", installed_version(mport, PKG_NAME));
+	ATF_REQUIRE_EQ(1, count_pkg_of_type(mport, PKG_NAME, MPORT_TYPE_SYSTEM));
+	ATF_REQUIRE_EQ(0, access(test_path(PKG_FILE_ABS), F_OK));
+
+	mport_instance_free(mport);
+}
+ATF_TC_CLEANUP(update_keeps_system_type, tc)
+{
+	(void)tc;
+
+	cleanup_test_root();
+}
+
+ATF_TC_WITH_CLEANUP(upgrade_skips_system_packages);
+ATF_TC_HEAD(upgrade_skips_system_packages, tc)
+{
+	atf_tc_set_md_var(tc, "descr", "mport_upgrade leaves system packages alone");
+	atf_tc_set_md_var(tc, "require.user", "root");
+}
+ATF_TC_BODY(upgrade_skips_system_packages, tc)
+{
+	mportInstance *mport;
+	const char *file;
+
+	(void)tc;
+
+	mport = create_test_instance();
+	pkg_type = MPORT_TYPE_SYSTEM;
+	file = create_package_version(mport, PKG_NAME, "1.0", NULL);
+	ATF_REQUIRE_MSG(mport_install_primative(mport, file, NULL, MPORT_EXPLICIT) == MPORT_OK,
+	    "%s", mport_err_string());
+
+	shown_messages[0] = '\0';
+	mport->msg_cb = capture_message;
+
+	/* the only installed package is a system one: nothing is considered */
+	ATF_REQUIRE_MSG(mport_upgrade(mport) == MPORT_OK, "%s", mport_err_string());
+	ATF_REQUIRE_MSG(
+	    strstr(shown_messages, "Skipping 1 system package;") != NULL, "%s", shown_messages);
+	ATF_REQUIRE_MSG(strstr(shown_messages, "Total: 0") != NULL, "%s", shown_messages);
+	ATF_REQUIRE_STREQ("1.0", installed_version(mport, PKG_NAME));
+	ATF_REQUIRE_EQ(1, count_pkg_of_type(mport, PKG_NAME, MPORT_TYPE_SYSTEM));
+
+	mport_instance_free(mport);
+}
+ATF_TC_CLEANUP(upgrade_skips_system_packages, tc)
+{
+	(void)tc;
+
+	cleanup_test_root();
+}
+
 ATF_TP_ADD_TCS(tp)
 {
 	ATF_TP_ADD_TC(tp, install_replaces_previous_os_release);
@@ -2416,6 +2575,10 @@ ATF_TP_ADD_TCS(tp)
 	ATF_TP_ADD_TC(tp, update_skips_locked_package);
 	ATF_TP_ADD_TC(tp, update_shows_upgrade_messages_for_replaced_version);
 	ATF_TP_ADD_TC(tp, kld_runs_kldxref_on_install_and_delete);
+	ATF_TP_ADD_TC(tp, install_records_system_type);
+	ATF_TP_ADD_TC(tp, install_records_app_type);
+	ATF_TP_ADD_TC(tp, update_keeps_system_type);
 
+	ATF_TP_ADD_TC(tp, upgrade_skips_system_packages);
 	return atf_no_error();
 }
