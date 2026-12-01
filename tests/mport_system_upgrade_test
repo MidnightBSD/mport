@@ -226,7 +226,10 @@ staged_catalog_body()
 ./var/db type=dir uname=root gname=wheel mode=0750 tags=package=clibs
 ./var/db type=dir uname=root gname=wheel mode=0755 tags=package=clibs
 ./var/db/ type=dir uname=root gname=wheel mode=0755 tags=package=runtime
+./var/empty type=dir uname=root gname=wheel mode=0555 flags=schg tags=package=clibs
 ./var/empty type=dir uname=root gname=wheel mode=0555 flags=schg tags=package=runtime
+./var/empty type=dir uname=root gname=wheel mode=0700 tags=package=unselected
+./var/empty type=dir uname=root gname=wheel mode=0750
 ./etc/example type=file uname=root gname=wheel mode=0600 tags=package=runtime,config
 ./etc/example-alias type=file uname=root gname=wheel mode=0600 tags=package=runtime
 ./etc/passwd type=file uname=root gname=wheel mode=0644 tags=package=runtime
@@ -236,8 +239,8 @@ staged_catalog_body()
 ./usr/share type=dir uname=root gname=wheel mode=0755
 ./usr/share/man type=dir uname=root gname=wheel mode=0755
 ./usr/share/man/man1 type=dir uname=root gname=wheel mode=0755
-./usr/share/man/man1/example.1 type=file uname=root gname=wheel mode=0444 tags=package=clibs
-./usr/share/man/man1/example.1 type=file uname=root gname=wheel mode=0444 tags=package=runtime
+./usr/share/man//man1/example.1 type=file uname=root gname=wheel mode=0444 tags=package=clibs
+./usr/share/man/man1/example.1 uname=root gname=wheel mode=0444 tags=package=runtime type=file
 META
 	printf '%s\n' clibs 'runtime clibs' > profile
 	atf_check -s exit:0 -e ignore openssl genpkey -algorithm RSA \
@@ -254,6 +257,7 @@ META
 	[ ! root/etc/example -ef root/etc/example-alias ] || atf_fail "config hardlink retained"
 	atf_check -o match:'schg' stat -f %Sf root/lib/example
 	atf_check -o match:'schg' stat -f %Sf root/var/empty
+	atf_check -o inline:'555\n' stat -f %Lp root/var/empty
 	[ ! -e root/etc/passwd ] || atf_fail "generated account database was packaged"
 	atf_check -o not-match:'schg' stat -f %Sf world/lib/example
 	atf_check -o not-match:'schg' stat -f %Sf world/var/empty
@@ -263,12 +267,24 @@ META
 	atf_check -s exit:0 -o ignore "$mport" -c root system-upgrade \
 	    /repo2/catalog /repo2/catalog.sig /public.pem
 	atf_check -o match:'schg' stat -f %Sf root/var/empty
+
+	mkdir -p blocked/tmp blocked/var/db blocked/var/empty
+	cp root/public.pem blocked/public.pem
+	cp -R root/repo blocked/repo
+	printf 'unexpected file\n' > blocked/var/empty/local
+	atf_check -s not-exit:0 -o ignore -e match:'/var/empty contains unexpected files' \
+	    "$mport" -c blocked system-upgrade --bootstrap /repo/catalog /repo/catalog.sig /public.pem
+	atf_check -o inline:'unexpected file\n' cat blocked/var/empty/local
+	atf_check -o not-match:'schg' stat -f %Sf blocked/var/empty
 }
 
 staged_catalog_cleanup()
 {
 	if [ -f root/lib/example ]; then
 		chflags noschg root/lib/example
+	fi
+	if [ -f blocked/lib/example ]; then
+		chflags noschg blocked/lib/example
 	fi
 	if [ -d root/var/empty ]; then
 		chflags noschg root/var/empty

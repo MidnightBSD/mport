@@ -85,7 +85,7 @@ static int create_depends(mportInstance *mport, mportPackageMeta *pkg);
 static int create_annotations(mportInstance *mport, mportPackageMeta *pkg);
 
 static int create_dir_asset_fd(mportInstance *, const char *, const char *, mode_t, int *);
-static int apply_dir_asset_attrs(int, mportAssetListEntry *, uid_t, gid_t, bool);
+static int apply_dir_asset_attrs(int, const mportAssetListEntry *, uid_t, gid_t, bool);
 static int insert_autodir_assets(mportInstance *, sqlite3_stmt *, mportPackageMeta *,
     mportAssetList *, mportAssetList *, const char *);
 
@@ -501,8 +501,8 @@ out:
 }
 
 static int
-apply_dir_asset_attrs(int dirfd, /*@notnull@*/ mportAssetListEntry *e, uid_t default_uid,
-    gid_t default_gid, bool system)
+apply_dir_asset_attrs(int dirfd, /*@notnull@*/ /*@observer@*/ /*@in@*/ const mportAssetListEntry *e,
+    uid_t default_uid, gid_t default_gid, bool system)
 {
 	struct stat sb;
 	mode_t *dirset = NULL;

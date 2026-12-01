@@ -126,14 +126,15 @@ END {
 			dirs[path] = path " type=dir uname=root gname=wheel mode=0755"
 			attrs[path] = "root,wheel,0755"
 		}
-		if (path in directory_attrs) {
+		if (path in directory_rows) {
 			split(directory_attrs[path], parts, SUBSEP)
-			attrs[path] = parts[1]
-			dirs[path] = directory_rows[path]
+			dir_attrs = parts[1]
+		} else {
+			dir_attrs = attrs[path]
 		}
-		print path "\t@dir(" attrs[path] ") " substr(path, 2) > (outdir "/" pkg ".paths")
+		print path "\t@dir(" dir_attrs ") " substr(path, 2) > (outdir "/" pkg ".paths")
 		if (!(path in written)) {
-			print dirs[path] > manifest
+			print (path in directory_rows ? directory_rows[path] : dirs[path]) > manifest
 			written[path] = 1
 		}
 	}

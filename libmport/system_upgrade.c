@@ -361,8 +361,9 @@ inspect_assets(/*@notnull@*/ mportInstance *mport, /*@notnull@*/ mportBundleRead
 				goto done;
 			if (strcmp(path, EMPTY_DIR) == 0 &&
 			    mport_db_do(mport->db,
-				"INSERT INTO temp.system_paths VALUES (%Q,%Q,%d,NULL,0,0,0)", path,
-				pkg, SYSTEM_DIRECTORY) != MPORT_OK)
+				"INSERT INTO temp.system_paths SELECT %Q,%Q,%d,NULL,0,0,0 "
+				"WHERE NOT EXISTS (SELECT 1 FROM temp.system_paths WHERE path=%Q AND kind=%d)",
+				path, pkg, SYSTEM_DIRECTORY, path, SYSTEM_DIRECTORY) != MPORT_OK)
 				goto done;
 			continue;
 		}
@@ -640,8 +641,10 @@ run_finalizer(/*@notnull@*/ char *const argv[])
 	return MPORT_OK;
 }
 
+/* On success a declared /var/empty is empty, root-owned, and system immutable. */
 static int
-protect_empty_directory(/*@notnull@*/ mportInstance *mport)
+protect_empty_directory(/*@notnull@*/ /*@observer@*/ /*@in@*/ const mportInstance *mport)
+/*@requires mport->rootfd >= 0 @*/
 {
 	struct stat root, st;
 	/*@observer@*/ /*@null@*/ struct dirent *entry;
