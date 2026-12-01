@@ -64,8 +64,18 @@ awk '
 ' "$profile" > "$work/profile" ||
 	die "invalid profile, duplicate group, or dependency out of order"
 
+# Multiple manuals can install the same alias. Keep the install record for
+# the last manual file written to that path, even if its group is unselected.
+awk '
+	NR == FNR {
+		if ($1 ~ /^\.\/usr\/share\/man\// && $0 ~ / type=(file|link) /)
+			last[$1] = FNR
+		next
+	}
+	!($1 in last) || last[$1] == FNR
+' "$world/METALOG" "$world/METALOG" > "$work/world.metalog"
 awk -v profile="$work/profile" -v manifest="$work/world.meta" -v outdir="$work/plists" \
-    -f "$scriptdir/system-plists.awk" "$work/profile" "$world/METALOG"
+    -f "$scriptdir/system-plists.awk" "$work/profile" "$work/world.metalog"
 if grep -Eq '^kernel([[:space:]]|$)' "$work/profile"; then
 	[ "$kernel" != - ] && [ -r "$kernel/kernel.meta" ] || die "missing kernel.meta"
 	awk -v profile="$work/profile" -v manifest="$work/kernel.meta" \

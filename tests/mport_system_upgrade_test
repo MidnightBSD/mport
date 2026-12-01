@@ -208,12 +208,14 @@ staged_catalog_body()
 	[ -x "$create" ] && [ -x "$mport" ] && [ -x "$producer" ] ||
 	    atf_skip "release tools were not built"
 
-	mkdir -p root/tmp root/var/db world/etc world/lib world/var/db
+	mkdir -p root/tmp root/var/db world/etc world/lib world/var/db world/var/empty \
+	    world/usr/share/man/man1
 	printf 'test default\n' > world/etc/example
 	ln world/etc/example world/etc/example-alias
 	printf 'private state\n' > world/etc/passwd
 	printf 'test library\n' > world/lib/example
 	printf 'test data\n' > world/var/db/example
+	printf 'final manual\n' > world/usr/share/man/man1/example.1
 	cat > world/METALOG <<'META'
 #mtree 2.0
 . type=dir uname=root gname=wheel mode=0755
@@ -221,11 +223,21 @@ staged_catalog_body()
 ./lib type=dir uname=root gname=wheel mode=0755
 ./var type=dir uname=root gname=wheel mode=0755
 ./var/db type=dir uname=root gname=wheel mode=0755
+./var/db type=dir uname=root gname=wheel mode=0750 tags=package=clibs
+./var/db type=dir uname=root gname=wheel mode=0755 tags=package=clibs
+./var/db/ type=dir uname=root gname=wheel mode=0755 tags=package=runtime
+./var/empty type=dir uname=root gname=wheel mode=0555 flags=schg tags=package=runtime
 ./etc/example type=file uname=root gname=wheel mode=0600 tags=package=runtime,config
 ./etc/example-alias type=file uname=root gname=wheel mode=0600 tags=package=runtime
 ./etc/passwd type=file uname=root gname=wheel mode=0644 tags=package=runtime
 ./lib/example type=file uname=root gname=wheel mode=0444 flags=schg tags=package=clibs
-./var/db/example type=file uname=root gname=wheel mode=0644 tags=package=runtime
+./var/db//example type=file uname=root gname=wheel mode=0644 tags=package=runtime
+./usr type=dir uname=root gname=wheel mode=0755
+./usr/share type=dir uname=root gname=wheel mode=0755
+./usr/share/man type=dir uname=root gname=wheel mode=0755
+./usr/share/man/man1 type=dir uname=root gname=wheel mode=0755
+./usr/share/man/man1/example.1 type=file uname=root gname=wheel mode=0444 tags=package=clibs
+./usr/share/man/man1/example.1 type=file uname=root gname=wheel mode=0444 tags=package=runtime
 META
 	printf '%s\n' clibs 'runtime clibs' > profile
 	atf_check -s exit:0 -e ignore openssl genpkey -algorithm RSA \
@@ -237,17 +249,29 @@ META
 	    /repo/catalog /repo/catalog.sig /public.pem
 	atf_check -o inline:'600\n' stat -f %Lp root/etc/example
 	atf_check -o inline:'test data\n' cat root/var/db/example
+	atf_check -o inline:'final manual\n' cat root/usr/share/man/man1/example.1
 	[ world/etc/example -ef world/etc/example-alias ] || atf_fail "stage hardlink changed"
 	[ ! root/etc/example -ef root/etc/example-alias ] || atf_fail "config hardlink retained"
 	atf_check -o match:'schg' stat -f %Sf root/lib/example
+	atf_check -o match:'schg' stat -f %Sf root/var/empty
 	[ ! -e root/etc/passwd ] || atf_fail "generated account database was packaged"
 	atf_check -o not-match:'schg' stat -f %Sf world/lib/example
+	atf_check -o not-match:'schg' stat -f %Sf world/var/empty
+
+	atf_check -s exit:0 -o ignore env MPORT_CREATE="$create" ABI_FILE=/usr/bin/uname \
+	    "$producer" "$PWD/world" - profile "$(uname -r)" "$(uname -m)" 4.2.2 key.pem root/repo2
+	atf_check -s exit:0 -o ignore "$mport" -c root system-upgrade \
+	    /repo2/catalog /repo2/catalog.sig /public.pem
+	atf_check -o match:'schg' stat -f %Sf root/var/empty
 }
 
 staged_catalog_cleanup()
 {
 	if [ -f root/lib/example ]; then
 		chflags noschg root/lib/example
+	fi
+	if [ -d root/var/empty ]; then
+		chflags noschg root/var/empty
 	fi
 }
 
