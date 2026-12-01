@@ -155,17 +155,26 @@ open_bundle(/*@notnull@*/ mportInstance *mport, int fd, /*@out@*/ mportBundleRea
 	return MPORT_OK;
 }
 
+enum system_file_kind {
+	SYSTEM_DIRECTORY,
+	SYSTEM_REGULAR,
+	SYSTEM_SYMLINK,
+	SYSTEM_HARDLINK,
+	SYSTEM_CONFIG
+};
+
 static int
 check_target_path(/*@notnull@*/ mportInstance *mport, /*@notnull@*/ const char *path,
-    bool directory, /*@out@*/ bool *exists)
+    enum system_file_kind kind, /*@out@*/ struct stat *current, /*@out@*/ bool *exists)
 {
 	struct stat root, st;
 	char *component, *cursor, copy[FILENAME_MAX];
 	int fd;
 
 	*exists = false;
-	if (strcmp(path, MPORT_INST_DIR) == 0 || mport_starts_with(path, MPORT_INST_DIR "/") ||
-	    strcmp(path, "/dev") == 0 || mport_starts_with(path, "/dev/"))
+	*current = (struct stat) { 0 };
+	if (strcmp(path, MPORT_INST_DIR) == 0 || mport_starts_with(MPORT_INST_DIR "/", path) ||
+	    strcmp(path, "/dev") == 0 || mport_starts_with("/dev/", path))
 		RETURN_ERRORX(MPORT_ERR_FATAL, "Reserved system path %s", path);
 	if (fstat(mport->rootfd, &root) == -1)
 		RETURN_ERROR(MPORT_ERR_FATAL, strerror(errno));
@@ -176,29 +185,98 @@ check_target_path(/*@notnull@*/ mportInstance *mport, /*@notnull@*/ const char *
 	strlcpy(copy, path + 1, sizeof(copy));
 	cursor = copy;
 	while ((component = strsep(&cursor, "/")) != NULL) {
-		int flags = O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK;
-		if (directory || cursor != NULL)
-			flags |= O_DIRECTORY;
-		int next = openat(fd, component, flags);
-		int error = errno;
-		close(fd);
-		if (next == -1) {
+		if (fstatat(fd, component, &st, AT_SYMLINK_NOFOLLOW) == -1) {
+			int error = errno;
+			close(fd);
 			if (error == ENOENT)
 				return MPORT_OK;
 			RETURN_ERRORX(MPORT_ERR_FATAL, "Cannot inspect system path %s: %s", path,
 			    strerror(error));
 		}
-		fd = next;
-		if (fstat(fd, &st) == -1 || st.st_dev != root.st_dev ||
-		    (cursor == NULL && !directory && (!S_ISREG(st.st_mode) || st.st_nlink != 1))) {
+		if (st.st_dev != root.st_dev)
+			break;
+		if (cursor == NULL) {
 			close(fd);
-			RETURN_ERRORX(MPORT_ERR_FATAL,
-			    "Shared filesystem or unexpected file type at %s", path);
+			mode_t expected = S_IFREG;
+			if (kind == SYSTEM_DIRECTORY)
+				expected = S_IFDIR;
+			else if (kind == SYSTEM_SYMLINK)
+				expected = S_IFLNK;
+			if ((st.st_mode & S_IFMT) != expected ||
+			    (kind == SYSTEM_CONFIG && st.st_nlink != 1))
+				RETURN_ERRORX(MPORT_ERR_FATAL,
+				    "Cannot inspect system path %s: shared filesystem or unexpected file type",
+				    path);
+			*current = st;
+			*exists = true;
+			return MPORT_OK;
 		}
+		int next = openat(fd, component, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+		int error = errno;
+		close(fd);
+		if (next == -1)
+			RETURN_ERRORX(MPORT_ERR_FATAL, "Cannot inspect system path %s: %s", path,
+			    strerror(error));
+		fd = next;
 	}
 	close(fd);
-	*exists = true;
-	return MPORT_OK;
+	RETURN_ERRORX(MPORT_ERR_FATAL,
+	    "Cannot inspect system path %s: shared filesystem or unexpected file type", path);
+}
+
+/* Preserve relative and absolute base links without traversing them at install time. */
+static bool
+valid_symlink(/*@notnull@*/ struct archive_entry *entry, /*@notnull@*/ const char *path)
+{
+	const char *target = archive_entry_symlink(entry);
+	unsigned depth = 0;
+
+	if (target == NULL || *target == '\0' || strlen(target) >= FILENAME_MAX ||
+	    archive_entry_hardlink(entry) != NULL || archive_entry_filetype(entry) != AE_IFLNK ||
+	    archive_entry_size(entry) != 0)
+		return false;
+	if (*target != '/') {
+		for (const char *p = path + 1; *p != '\0'; p++) {
+			if (*p == '/')
+				depth++;
+		}
+	}
+	for (const char *p = target; *p != '\0';) {
+		size_t len = strcspn(p, "/");
+		if (len == 2 && p[0] == '.' && p[1] == '.') {
+			if (depth == 0)
+				return false;
+			depth--;
+		} else if (len != 0 && !(len == 1 && p[0] == '.')) {
+			depth++;
+		}
+		p += len;
+		if (*p == '/')
+			p++;
+	}
+	return true;
+}
+
+static bool
+live_payload_matches(/*@notnull@*/ const char *path, enum system_file_kind kind,
+    /*@notnull@*/ const char *digest)
+{
+	if (kind == SYSTEM_SYMLINK) {
+		char target[FILENAME_MAX], actual[65];
+		ssize_t n = readlink(path, target, sizeof(target));
+		if (n < 0 || (size_t)n >= sizeof(target))
+			return false;
+		target[n] = '\0';
+		mport_system_link_digest(target, actual);
+		return strcmp(actual, digest) == 0;
+	}
+
+	int fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOFOLLOW);
+	if (fd == -1)
+		return false;
+	bool match = mport_verify_hash_fd(fd, digest);
+	close(fd);
+	return match;
 }
 
 static int
@@ -256,6 +334,9 @@ inspect_assets(/*@notnull@*/ mportInstance *mport, /*@notnull@*/ mportBundleRead
 		const char *digest = (const char *)sqlite3_column_text(stmt, 2);
 		int owners, conversions;
 		bool exists, directory;
+		struct stat live;
+		enum system_file_kind kind;
+		char link_digest[65];
 
 		asset.type = sqlite3_column_int(stmt, 0);
 		if (asset.type == ASSET_COMMENT)
@@ -270,13 +351,58 @@ inspect_assets(/*@notnull@*/ mportInstance *mport, /*@notnull@*/ mportBundleRead
 			SET_ERRORX(MPORT_ERR_FATAL, "Missing system asset path in %s", pkg);
 			goto done;
 		}
-		if (mport_config_path("/", data, path, sizeof(path)) != MPORT_OK ||
-		    check_target_path(mport, path, directory, &exists) != MPORT_OK)
+		if (mport_config_path("/", data, path, sizeof(path)) != MPORT_OK)
 			goto done;
-		if (directory)
+		if (directory) {
+			if (check_target_path(mport, path, SYSTEM_DIRECTORY, &live, &exists) !=
+			    MPORT_OK)
+				goto done;
 			continue;
-		if (mport_db_do(mport->db, "INSERT INTO temp.system_paths VALUES (%Q,%Q)", path,
-			pkg) != MPORT_OK) {
+		}
+		if (mport_bundle_read_next_entry(bundle, &entry) != MPORT_OK)
+			goto done;
+		if (entry == NULL || strcmp(archive_entry_pathname(entry), data) != 0) {
+			SET_ERRORX(MPORT_ERR_FATAL, "Unexpected system payload for %s", path);
+			goto done;
+		}
+		const char *symlink = archive_entry_symlink(entry);
+		const char *hardlink = archive_entry_hardlink(entry);
+		kind = asset.type == ASSET_CONFIG ? SYSTEM_CONFIG : SYSTEM_REGULAR;
+		if (asset.type != ASSET_CONFIG && symlink != NULL && valid_symlink(entry, path)) {
+			kind = SYSTEM_SYMLINK;
+			mport_system_link_digest(symlink, link_digest);
+			digest = link_digest;
+		} else if (asset.type != ASSET_CONFIG && hardlink != NULL && symlink == NULL &&
+		    archive_entry_size(entry) == 0 && digest != NULL) {
+			char target[FILENAME_MAX];
+			int earlier;
+			if (mport_config_path("/", hardlink, target, sizeof(target)) != MPORT_OK ||
+			    mport_db_count(mport->db, &earlier,
+				"SELECT COUNT(*) FROM temp.system_paths WHERE path=%Q AND pkg=%Q "
+				"AND kind=%d AND digest=%Q",
+				target, pkg, SYSTEM_REGULAR, digest) != MPORT_OK)
+				goto done;
+			if (earlier != 1) {
+				SET_ERRORX(MPORT_ERR_FATAL,
+				    "Hardlink target must be an earlier file in %s: %s", pkg, path);
+				goto done;
+			}
+			kind = SYSTEM_HARDLINK;
+		} else if (symlink != NULL || hardlink != NULL ||
+		    archive_entry_filetype(entry) != AE_IFREG) {
+			SET_ERRORX(MPORT_ERR_FATAL, "Unexpected system payload for %s", path);
+			goto done;
+		}
+		if (digest == NULL || strlen(digest) != 64) {
+			SET_ERRORX(MPORT_ERR_FATAL, "Missing system payload digest for %s", path);
+			goto done;
+		}
+		if (check_target_path(mport, path, kind, &live, &exists) != MPORT_OK)
+			goto done;
+		if (mport_db_do(mport->db,
+			"INSERT INTO temp.system_paths VALUES (%Q,%Q,%d,%Q,%lld,%lld,%lld)", path,
+			pkg, kind, digest, (long long)live.st_dev, (long long)live.st_ino,
+			(long long)(S_ISREG(live.st_mode) ? live.st_nlink : 0)) != MPORT_OK) {
 			SET_ERRORX(MPORT_ERR_FATAL, "Duplicate system asset path %s", path);
 			goto done;
 		}
@@ -294,15 +420,6 @@ inspect_assets(/*@notnull@*/ mportInstance *mport, /*@notnull@*/ mportBundleRead
 			    "Ownership conflict or unplanned asset transition at %s", path);
 			goto done;
 		}
-		if (mport_bundle_read_next_entry(bundle, &entry) != MPORT_OK)
-			goto done;
-		if (entry == NULL || strcmp(archive_entry_pathname(entry), data) != 0 ||
-		    archive_entry_filetype(entry) != AE_IFREG ||
-		    archive_entry_hardlink(entry) != NULL || digest == NULL ||
-		    strlen(digest) != 64) {
-			SET_ERRORX(MPORT_ERR_FATAL, "Unexpected system payload for %s", path);
-			goto done;
-		}
 		if (asset.type == ASSET_CONFIG && item->changed) {
 			strlcpy(asset.checksum, digest, sizeof(asset.checksum));
 			if (mport_config_install(mport, bundle, entry, pkg, path, &asset, true) !=
@@ -310,7 +427,8 @@ inspect_assets(/*@notnull@*/ mportInstance *mport, /*@notnull@*/ mportBundleRead
 				goto done;
 			continue;
 		}
-		if (verify_payload(bundle, path, digest) != MPORT_OK)
+		if (kind != SYSTEM_SYMLINK && kind != SYSTEM_HARDLINK &&
+		    verify_payload(bundle, path, digest) != MPORT_OK)
 			goto done;
 		if (!item->changed) {
 			if (mport_db_count(mport->db, &owners,
@@ -327,16 +445,10 @@ inspect_assets(/*@notnull@*/ mportInstance *mport, /*@notnull@*/ mportBundleRead
 				"SELECT COUNT(*) FROM assets WHERE data=%Q AND pkg=%Q", path,
 				pkg) != MPORT_OK)
 				goto done;
-			if (owners == 0) {
-				int fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOFOLLOW);
-				bool match = fd != -1 && mport_verify_hash_fd(fd, digest);
-				if (fd != -1)
-					close(fd);
-				if (!match) {
-					SET_ERRORX(MPORT_ERR_FATAL,
-					    "Unmanaged file obstructs system update: %s", path);
-					goto done;
-				}
+			if (owners == 0 && !live_payload_matches(path, kind, digest)) {
+				SET_ERRORX(MPORT_ERR_FATAL,
+				    "Unmanaged file obstructs system update: %s", path);
+				goto done;
 			}
 		}
 	}
@@ -442,6 +554,16 @@ check_plan(/*@notnull@*/ mportInstance *mport)
 		RETURN_CURRENT_ERROR;
 	if (count != 0)
 		RETURN_ERROR(MPORT_ERR_FATAL, "The system catalog contains conflicting packages");
+
+	/* Clearing inode flags affects every hardlink, including old aliases. */
+	if (mport_db_count(mport->db, &count,
+		"SELECT COUNT(*) FROM (SELECT dev,ino FROM temp.system_paths WHERE nlink>1 "
+		"GROUP BY dev,ino HAVING COUNT(*) != MAX(nlink) OR COUNT(DISTINCT pkg)!=1)") !=
+	    MPORT_OK)
+		RETURN_CURRENT_ERROR;
+	if (count != 0)
+		RETURN_ERROR(
+		    MPORT_ERR_FATAL, "System update cannot replace an incomplete hardlink group");
 
 	/* Order in the signed catalog is the installation order. */
 	if (mport_db_prepare(mport->db, &stmt,
@@ -639,7 +761,9 @@ mport_system_upgrade(/*@notnull@*/ mportInstance *mport, /*@notnull@*/ const cha
 		"CREATE TEMP TABLE system_packages (pkg TEXT PRIMARY KEY, version TEXT)") !=
 		MPORT_OK ||
 	    mport_db_do(mport->db,
-		"CREATE TEMP TABLE system_paths (path TEXT PRIMARY KEY, pkg TEXT)") != MPORT_OK ||
+		"CREATE TEMP TABLE system_paths (path TEXT PRIMARY KEY, pkg TEXT, "
+		"kind INTEGER, digest TEXT, dev INTEGER, ino INTEGER, nlink INTEGER)") !=
+		MPORT_OK ||
 	    mport_db_do(mport->db,
 		"CREATE TEMP TABLE system_dependencies (pkg TEXT, name TEXT, version TEXT)") !=
 		MPORT_OK ||

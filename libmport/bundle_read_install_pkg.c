@@ -922,12 +922,27 @@ do_actual_install(mportInstance *mport, mportBundleRead *bundle, mportPackageMet
 				goto ERROR;
 			}
 
+			const char *symlink = archive_entry_symlink(entry);
+			const char *hardlink = archive_entry_hardlink(entry);
+			bool system_symlink = mport->systemTransaction && symlink != NULL;
+			bool system_hardlink = mport->systemTransaction && hardlink != NULL;
+			if (system_symlink)
+				mport_system_link_digest(symlink, e->checksum);
+			if (system_hardlink) {
+				char target[FILENAME_MAX];
+				if (mport_config_path(cwd, hardlink, target, sizeof(target)) !=
+				    MPORT_OK)
+					goto ERROR;
+				/* The signed plan allows hardlinks only to an earlier payload. */
+				archive_entry_set_hardlink(entry, target);
+			}
+
 			archive_entry_set_pathname(entry, file);
 
 			if (mport_bundle_read_extract_next_file(bundle, entry) != MPORT_OK)
 				goto ERROR;
 
-			if (e->checksum != NULL && e->checksum[0] != '\0') {
+			if (!system_symlink && e->checksum[0] != '\0') {
 				char hash[65];
 				if (strlen(e->checksum) < 34) {
 					if (MD5File(file, hash) == NULL) {
@@ -968,6 +983,10 @@ do_actual_install(mportInstance *mport, mportBundleRead *bundle, mportPackageMet
 			 * non-regular file is left unmodified, as before, but is
 			 * still recorded in the database below.
 			 */
+			if (system_symlink || system_hardlink) {
+				(mport->progress_step_cb)(++file_count, file_total, file);
+				break;
+			}
 			filefd = open(file, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC);
 			if (filefd == -1 && errno != EMLINK && errno != ELOOP) {
 				SET_ERRORX(MPORT_ERR_FATAL, "Unable to open file %s: %s", file,

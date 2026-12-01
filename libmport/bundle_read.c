@@ -299,7 +299,7 @@ mport_bundle_read_extract_next_file(mportBundleRead *bundle, struct archive_entr
 	    ARCHIVE_EXTRACT_ACL | ARCHIVE_EXTRACT_FFLAGS;
 	if (bundle->system)
 		flags |= ARCHIVE_EXTRACT_SECURE_SYMLINKS | ARCHIVE_EXTRACT_SECURE_NODOTDOT |
-		    ARCHIVE_EXTRACT_SAFE_WRITES;
+		    ARCHIVE_EXTRACT_SAFE_WRITES | ARCHIVE_EXTRACT_CLEAR_NOCHANGE_FFLAGS;
 	if (archive_read_extract(bundle->archive, entry, flags) != ARCHIVE_OK) {
 		RETURN_ERRORX(MPORT_ERR_FATAL, "%s: %s", archive_error_string(bundle->archive),
 		    entry != NULL ? archive_entry_pathname(entry) : "unknown file");

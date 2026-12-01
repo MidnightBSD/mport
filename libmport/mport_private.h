@@ -85,6 +85,7 @@ int mport_check_mutation_type(
 #define MPORT_CONFIG_MAX 1048576
 int mport_config_merge(const char *, size_t, const char *, size_t, const char *, size_t,
     /*@out@*/ char **, /*@out@*/ size_t *);
+void mport_system_link_digest(/*@notnull@*/ const char *, /*@out@*/ char *);
 int mport_config_path(/*@notnull@*/ const char *, /*@notnull@*/ const char *,
     /*@out@*/ char *, size_t);
 int mport_config_cleanup(/*@notnull@*/ mportInstance *, /*@notnull@*/ const char *, bool);

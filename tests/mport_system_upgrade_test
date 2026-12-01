@@ -125,7 +125,135 @@ managed_config_body()
 	atf_check -s exit:0 -o match:'Locally modified configuration' "$mport" -c root verify test-runtime
 }
 
+atf_test_case system_links_and_flags cleanup
+system_links_and_flags_head()
+{
+	atf_set "require.user" "root"
+	atf_set "require.progs" "openssl sha256 chflags stat"
+	atf_set "descr" "System updates preserve hardlinks, symlinks and immutable flags"
+}
+
+system_links_and_flags_body()
+{
+	src=$(atf_get_srcdir)
+	create="$src/../rescue/mport.create/mport.create"
+	mport="$src/../rescue/mport/mport"
+	[ -x "$create" ] && [ -x "$mport" ] || atf_skip "static mport tools were not built"
+
+	mkdir -p root/tmp root/var/db stage/rescue stage/lib
+	printf '%s\n' /rescue/base /rescue/alias /lib/immutable /lib/relative > plist
+	printf 'old rescue\n' > stage/rescue/base
+	ln stage/rescue/base stage/rescue/alias
+	printf 'old library\n' > stage/lib/immutable
+	atf_check -s exit:0 chflags schg stage/lib/immutable
+	ln -s ../rescue/base stage/lib/relative
+	atf_check -s exit:0 -e ignore openssl genpkey -algorithm RSA \
+	    -pkeyopt rsa_keygen_bits:2048 -out key.pem
+	atf_check -s exit:0 openssl pkey -in key.pem -pubout -out root/public.pem
+
+	build_revision 1
+	atf_check -s exit:0 -o ignore "$mport" -c root system-upgrade --bootstrap \
+	    /repo1/catalog /repo1/catalog.sig /public.pem
+	[ root/rescue/base -ef root/rescue/alias ] || atf_fail "hardlink lost on bootstrap"
+	atf_check -o inline:'../rescue/base\n' readlink root/lib/relative
+	atf_check -o match:'schg' stat -f %Sf root/lib/immutable
+
+	printf 'new rescue\n' > stage/rescue/base
+	atf_check -s exit:0 chflags noschg stage/lib/immutable
+	printf 'new library\n' > stage/lib/immutable
+	atf_check -s exit:0 chflags schg stage/lib/immutable
+	unlink stage/lib/relative
+	ln -s /rescue/alias stage/lib/relative
+	build_revision 2
+	ln root/rescue/base root/unmanaged
+	atf_check -s not-exit:0 -o ignore -e match:'incomplete hardlink group' \
+	    "$mport" -c root system-upgrade /repo2/catalog /repo2/catalog.sig /public.pem
+	atf_check -o inline:'old rescue\n' cat root/rescue/base
+	unlink root/unmanaged
+
+	atf_check -s exit:0 -o ignore "$mport" -c root system-upgrade \
+	    /repo2/catalog /repo2/catalog.sig /public.pem
+	[ root/rescue/base -ef root/rescue/alias ] || atf_fail "hardlink lost on upgrade"
+	atf_check -o inline:'new rescue\n' cat root/rescue/alias
+	atf_check -o inline:'new library\n' cat root/lib/immutable
+	atf_check -o match:'schg' stat -f %Sf root/lib/immutable
+	atf_check -o inline:'/rescue/alias\n' readlink root/lib/relative
+	atf_check -s exit:0 -o match:'Keep test-runtime-2' "$mport" -c root system-upgrade -n \
+	    /repo2/catalog /repo2/catalog.sig /public.pem
+}
+
+system_links_and_flags_cleanup()
+{
+	for file in stage/lib/immutable root/lib/immutable; do
+		if [ -f "$file" ]; then
+			chflags noschg "$file"
+		fi
+	done
+}
+
+atf_test_case staged_catalog cleanup
+staged_catalog_head()
+{
+	atf_set "require.user" "root"
+	atf_set "require.progs" "openssl sha256 tar chflags"
+	atf_set "descr" "Release producer uses METALOG tags, ownership, modes and flags"
+}
+
+staged_catalog_body()
+{
+	src=$(atf_get_srcdir)
+	create="$src/../rescue/mport.create/mport.create"
+	mport="$src/../rescue/mport/mport"
+	producer="$src/../release/create-system-repo.sh"
+	[ -x "$create" ] && [ -x "$mport" ] && [ -x "$producer" ] ||
+	    atf_skip "release tools were not built"
+
+	mkdir -p root/tmp root/var/db world/etc world/lib world/var/db
+	printf 'test default\n' > world/etc/example
+	ln world/etc/example world/etc/example-alias
+	printf 'private state\n' > world/etc/passwd
+	printf 'test library\n' > world/lib/example
+	printf 'test data\n' > world/var/db/example
+	cat > world/METALOG <<'META'
+#mtree 2.0
+. type=dir uname=root gname=wheel mode=0755
+./etc type=dir uname=root gname=wheel mode=0755
+./lib type=dir uname=root gname=wheel mode=0755
+./var type=dir uname=root gname=wheel mode=0755
+./var/db type=dir uname=root gname=wheel mode=0755
+./etc/example type=file uname=root gname=wheel mode=0600 tags=package=runtime,config
+./etc/example-alias type=file uname=root gname=wheel mode=0600 tags=package=runtime
+./etc/passwd type=file uname=root gname=wheel mode=0644 tags=package=runtime
+./lib/example type=file uname=root gname=wheel mode=0444 flags=schg tags=package=clibs
+./var/db/example type=file uname=root gname=wheel mode=0644 tags=package=runtime
+META
+	printf '%s\n' clibs 'runtime clibs' > profile
+	atf_check -s exit:0 -e ignore openssl genpkey -algorithm RSA \
+	    -pkeyopt rsa_keygen_bits:2048 -out key.pem
+	atf_check -s exit:0 openssl pkey -in key.pem -pubout -out root/public.pem
+	atf_check -s exit:0 -o ignore env MPORT_CREATE="$create" ABI_FILE=/usr/bin/uname \
+	    "$producer" "$PWD/world" - profile "$(uname -r)" "$(uname -m)" 4.2.1 key.pem root/repo
+	atf_check -s exit:0 -o ignore "$mport" -c root system-upgrade --bootstrap \
+	    /repo/catalog /repo/catalog.sig /public.pem
+	atf_check -o inline:'600\n' stat -f %Lp root/etc/example
+	atf_check -o inline:'test data\n' cat root/var/db/example
+	[ world/etc/example -ef world/etc/example-alias ] || atf_fail "stage hardlink changed"
+	[ ! root/etc/example -ef root/etc/example-alias ] || atf_fail "config hardlink retained"
+	atf_check -o match:'schg' stat -f %Sf root/lib/example
+	[ ! -e root/etc/passwd ] || atf_fail "generated account database was packaged"
+	atf_check -o not-match:'schg' stat -f %Sf world/lib/example
+}
+
+staged_catalog_cleanup()
+{
+	if [ -f root/lib/example ]; then
+		chflags noschg root/lib/example
+	fi
+}
+
 atf_init_test_cases()
 {
 	atf_add_test_case managed_config
+	atf_add_test_case system_links_and_flags
+	atf_add_test_case staged_catalog
 }

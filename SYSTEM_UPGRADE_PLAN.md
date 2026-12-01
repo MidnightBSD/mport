@@ -46,6 +46,22 @@ For a conflict, persist the path, package versions, ancestor, and candidate loca
 - Establish an explicit policy for configuration and generated state. Package shipped defaults that administrators can edit. Keep host keys and similar machine-generated state outside bundle payloads. Validate account and group updates, and regenerate derived files from the finalized target configuration. [Existing runtime hook](https://github.com/MidnightBSD/src/blob/658e0c7ad442f71fe7c9e4ccf7c8d626498e67c8/release/packages/runtime.ucl#L18) · [Existing kernel hook](https://github.com/MidnightBSD/src/blob/658e0c7ad442f71fe7c9e4ccf7c8d626498e67c8/release/packages/kernel.ucl#L17)
 - Install the initial registered system into the test image from verified packages so that its baseline is known. Add distribution-set adoption in a later phase. Seed ownership and pristine configuration from verified artifacts for the **installed** release while preserving live files. Report paths whose ancestor cannot be established. [Current MidnightBSD installation media scope](https://github.com/MidnightBSD/src/blob/658e0c7ad442f71fe7c9e4ccf7c8d626498e67c8/release/packages.md#L80)
 
+### Stage-backed producer prototype
+
+`release/create-system-repo.sh` accepts a world stage, a kernel stage or `-` for a world-only catalog, a profile file, a target release and architecture, a package version, a signing key, and a new output directory. The world stage supplies `METALOG` and the target ABI file at `usr/bin/uname`. The kernel stage supplies `kernel.meta` and the `kernel/` payload tree. `MPORT_CREATE` selects the package builder and `ABI_FILE` can identify a staged binary elsewhere.
+
+Each profile line names a package group followed by its required groups. List dependencies before their consumers. For example, the following profile selects the core libraries, runtime, and one staged kernel.
+
+```text
+clibs
+runtime clibs
+kernel clibs runtime
+```
+
+The prototype restores staged file attributes from the selected metadata in a temporary tree and publishes the bundles with their signed catalog. It selects non-debug groups and leaves generated account databases, host keys, and update state to the target. It gives each managed configuration its own inode in the package so that updating a default such as `/root/.profile` leaves its staged hardlink alias independent. The profile must describe the release's dependency closure.
+
+Regular payloads carry file flags and preserve hardlink groups within a bundle. Directory entries carry ownership and mode through `@dir`. Directory flags, including `schg` on `/var/empty`, still need representation or a release finalizer. The script currently runs independently of `/usr/src/release`. Release integration needs a complete same-build world and kernel profile that includes the static updater and can boot from package payloads.
+
 ## 3. Plan the complete system update
 
 - Add a system catalog with a dedicated trust configuration. Sign the release identity, architecture, package set, and bundle hashes. Verify the catalog and fetch the complete update before applying. Match each bundle's verified identity and contents to the plan, including local media installs. Use an explicit target release for compatibility checks. The current application index fetch verifies a checksum obtained alongside the index. [Current index fetch](libmport/fetch.c)
