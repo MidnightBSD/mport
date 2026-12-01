@@ -60,7 +60,7 @@ kernel clibs runtime
 
 The prototype restores staged file attributes from the selected metadata in a temporary tree and publishes the bundles with their signed catalog. It selects non-debug groups and leaves generated account databases, host keys, and update state to the target. It gives each managed configuration its own inode in the package so that updating a default such as `/root/.profile` leaves its staged hardlink alias independent. The profile must describe the release's dependency closure.
 
-Regular payloads carry file flags and preserve hardlink groups within a bundle. Directory entries carry ownership and mode through `@dir`. Directory flags, including `schg` on `/var/empty`, still need representation or a release finalizer. The script currently runs independently of `/usr/src/release`. Release integration needs a complete same-build world and kernel profile that includes the static updater and can boot from package payloads.
+Regular payloads carry file flags and preserve hardlink groups within a bundle. Directory entries carry ownership and mode through `@dir`. System finalization validates `/var/empty` when it is in the signed package set and applies `schg` while preserving its other flags. General directory flag metadata remains future work. The script currently runs independently of `/usr/src/release`. Release integration needs a complete same-build world and kernel profile that includes the static updater and can boot from package payloads.
 
 ## 3. Plan the complete system update
 

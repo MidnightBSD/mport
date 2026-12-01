@@ -11,6 +11,12 @@ function fail(message)
 	exit 1
 }
 
+function need_parents(pkg, path)
+{
+	while (sub(/\/[^\/]+$/, "", path) && path != ".")
+		needed_dirs[pkg, path] = 1
+}
+
 FILENAME == profile {
 	sub(/#.*/, "")
 	if (NF != 0)
@@ -24,15 +30,21 @@ FILENAME == profile {
 	path = $1
 	if (path != "." && path !~ /^\.\//)
 		fail("Expected flat stage metadata: " path)
-	type = owner = group = mode = taglist = ""
+	if (gsub(/\/\/+/, "/", path))
+		$1 = path
+	type = owner = group = mode = flags = taglist = ""
 	for (i = 2; i <= NF; i++) {
 		if ($i ~ /^type=/) type = substr($i, 6)
 		if ($i ~ /^uname=/) owner = substr($i, 7)
 		if ($i ~ /^gname=/) group = substr($i, 7)
 		if ($i ~ /^mode=/) mode = substr($i, 6)
+		if ($i ~ /^flags=/) flags = substr($i, 7)
 		if ($i ~ /^tags=/) taglist = substr($i, 6)
 	}
 	if (type == "dir") {
+		# install(1) sometimes records a destination directory with a final slash.
+		sub(/\/+$/, "", path)
+		$1 = path
 		dirs[path] = $0
 		attrs[path] = owner "," group "," mode
 	}
@@ -64,15 +76,22 @@ FILENAME == profile {
 		fail("Unsupported path in selected package " pkg ": " path)
 	if (type != "file" && type != "link" && type != "dir")
 		fail("Unsupported file type in selected package " pkg ": " path)
-	if (path in selected && selected[path] != pkg)
+	if (type == "dir") {
+		if (path in selected)
+			fail("Conflicting package tags for " path)
+		directory_metadata[pkg, path] = attrs[path] SUBSEP flags
+		directory_rows[path] = $0
+		needed_dirs[pkg, path] = 1
+		need_parents(pkg, path)
+		next
+	}
+	if (path in directory_rows || (path in selected && selected[path] != pkg))
 		fail("Conflicting package tags for " path)
 
 	selected[path] = pkg
 	rows[path] = $0
 	prefix = ""
-	if (type == "dir")
-		prefix = "@dir(" attrs[path] ") "
-	else if (config != "" && type == "file")
+	if (config != "" && type == "file")
 		prefix = "@config "
 	plist[path] = prefix substr(path, 2)
 }
@@ -80,18 +99,22 @@ FILENAME == profile {
 END {
 	if (failed)
 		exit 1
+	# Compare the last install record from each package that lists the directory.
+	for (key in directory_metadata) {
+		split(key, parts, SUBSEP)
+		path = parts[2]
+		metadata = directory_metadata[key]
+		if (path in directory_attrs && directory_attrs[path] != metadata)
+			fail("Conflicting package directory metadata for " path)
+		directory_attrs[path] = metadata
+	}
 	print "#mtree 2.0" > manifest
 	print ". type=dir uname=root gname=wheel mode=0755" > manifest
 	for (path in selected) {
 		pkg = selected[path]
 		print path "\t" plist[path] > (outdir "/" pkg ".paths")
-		if (!(path in dirs))
-			print rows[path] > manifest
-		parent = path
-		if (path in dirs)
-			needed_dirs[pkg, path] = 1
-		while (sub(/\/[^\/]+$/, "", parent) && parent != ".")
-			needed_dirs[pkg, parent] = 1
+		print rows[path] > manifest
+		need_parents(pkg, path)
 	}
 	for (key in needed_dirs) {
 		split(key, parts, SUBSEP)
@@ -103,10 +126,15 @@ END {
 			dirs[path] = path " type=dir uname=root gname=wheel mode=0755"
 			attrs[path] = "root,wheel,0755"
 		}
-		if (!(path in selected) || selected[path] != pkg)
-			print path "\t@dir(" attrs[path] ") " substr(path, 2) > (outdir "/" pkg ".paths")
+		if (path in directory_rows) {
+			split(directory_attrs[path], parts, SUBSEP)
+			dir_attrs = parts[1]
+		} else {
+			dir_attrs = attrs[path]
+		}
+		print path "\t@dir(" dir_attrs ") " substr(path, 2) > (outdir "/" pkg ".paths")
 		if (!(path in written)) {
-			print dirs[path] > manifest
+			print (path in directory_rows ? directory_rows[path] : dirs[path]) > manifest
 			written[path] = 1
 		}
 	}

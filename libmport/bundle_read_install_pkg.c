@@ -85,7 +85,7 @@ static int create_depends(mportInstance *mport, mportPackageMeta *pkg);
 static int create_annotations(mportInstance *mport, mportPackageMeta *pkg);
 
 static int create_dir_asset_fd(mportInstance *, const char *, const char *, mode_t, int *);
-static int apply_dir_asset_attrs(int, mportAssetListEntry *, uid_t, gid_t);
+static int apply_dir_asset_attrs(int, const mportAssetListEntry *, uid_t, gid_t, bool);
 static int insert_autodir_assets(mportInstance *, sqlite3_stmt *, mportPackageMeta *,
     mportAssetList *, mportAssetList *, const char *);
 
@@ -501,19 +501,22 @@ out:
 }
 
 static int
-apply_dir_asset_attrs(int dirfd, mportAssetListEntry *e, uid_t default_uid, gid_t default_gid)
+apply_dir_asset_attrs(int dirfd, /*@notnull@*/ /*@observer@*/ /*@in@*/ const mportAssetListEntry *e,
+    uid_t default_uid, gid_t default_gid, bool system)
 {
 	struct stat sb;
 	mode_t *dirset = NULL;
 	mode_t dirnewmode;
 	uid_t dir_uid = default_uid;
 	gid_t dir_gid = default_gid;
+	bool immutable;
 
 	if (fstat(dirfd, &sb) == -1)
 		RETURN_ERRORX(
 		    MPORT_ERR_FATAL, "Unable to stat directory %s: %s", e->data, strerror(errno));
 	if (!S_ISDIR(sb.st_mode))
 		RETURN_ERRORX(MPORT_ERR_FATAL, "%s is not a directory", e->data);
+	immutable = system && (sb.st_flags & (SF_IMMUTABLE | UF_IMMUTABLE)) != 0;
 
 	if (e->mode != NULL && e->mode[0] != '\0') {
 		dirset = setmode(e->mode);
@@ -522,7 +525,9 @@ apply_dir_asset_attrs(int dirfd, mportAssetListEntry *e, uid_t default_uid, gid_
 		dirnewmode = getmode(dirset, sb.st_mode);
 		free(dirset);
 		dirset = NULL;
-		if (fchmod(dirfd, dirnewmode) == -1)
+		/* Reapplying the same mode can fail on immutable system directories. */
+		if ((!immutable || (sb.st_mode & ALLPERMS) != (dirnewmode & ALLPERMS)) &&
+		    fchmod(dirfd, dirnewmode) == -1)
 			RETURN_ERRORX(MPORT_ERR_FATAL,
 			    "Unable to set permissions on directory %s: %s", e->data,
 			    strerror(errno));
@@ -533,8 +538,9 @@ apply_dir_asset_attrs(int dirfd, mportAssetListEntry *e, uid_t default_uid, gid_
 	if (e->group != NULL && e->group[0] != '\0')
 		dir_gid = mport_get_gid(e->group);
 
-	if ((e->owner != NULL && e->owner[0] != '\0') ||
-	    (e->group != NULL && e->group[0] != '\0')) {
+	if (((e->owner != NULL && e->owner[0] != '\0') ||
+		(e->group != NULL && e->group[0] != '\0')) &&
+	    (!immutable || sb.st_uid != dir_uid || sb.st_gid != dir_gid)) {
 		if (fchown(dirfd, dir_uid, dir_gid) == -1)
 			RETURN_ERROR(MPORT_ERR_FATAL, "Unable to change owner");
 	}
@@ -829,7 +835,8 @@ do_actual_install(mportInstance *mport, mportBundleRead *bundle, mportPackageMet
 				(void)snprintf(file, FILENAME_MAX, "%s/%s", cwd, e->data);
 				mport_triggers_touch_dir(mport, file);
 			}
-			if (apply_dir_asset_attrs(dirfd, e, owner, group) != MPORT_OK) {
+			if (apply_dir_asset_attrs(
+				dirfd, e, owner, group, mport->systemTransaction) != MPORT_OK) {
 				close(dirfd);
 				goto ERROR;
 			}

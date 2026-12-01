@@ -6,6 +6,7 @@
 #include <sys/wait.h>
 #include <archive_entry.h>
 #include <ctype.h>
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <openssl/evp.h>
@@ -23,6 +24,7 @@
 #define CATALOG_MAX 65536
 #define PACKAGE_LIMIT 128
 #define UPDATE_STATE "system_upgrade_state"
+#define EMPTY_DIR "/var/empty"
 
 struct system_item {
 	/*@only@*/ mportPackageMeta *pkg;
@@ -357,6 +359,12 @@ inspect_assets(/*@notnull@*/ mportInstance *mport, /*@notnull@*/ mportBundleRead
 			if (check_target_path(mport, path, SYSTEM_DIRECTORY, &live, &exists) !=
 			    MPORT_OK)
 				goto done;
+			if (strcmp(path, EMPTY_DIR) == 0 &&
+			    mport_db_do(mport->db,
+				"INSERT INTO temp.system_paths SELECT %Q,%Q,%d,NULL,0,0,0 "
+				"WHERE NOT EXISTS (SELECT 1 FROM temp.system_paths WHERE path=%Q AND kind=%d)",
+				path, pkg, SYSTEM_DIRECTORY, path, SYSTEM_DIRECTORY) != MPORT_OK)
+				goto done;
 			continue;
 		}
 		if (mport_bundle_read_next_entry(bundle, &entry) != MPORT_OK)
@@ -633,6 +641,59 @@ run_finalizer(/*@notnull@*/ char *const argv[])
 	return MPORT_OK;
 }
 
+/* On success a declared /var/empty is empty, root-owned, and system immutable. */
+static int
+protect_empty_directory(/*@notnull@*/ /*@observer@*/ /*@in@*/ const mportInstance *mport)
+/*@requires mport->rootfd >= 0 @*/
+{
+	struct stat root, st;
+	/*@observer@*/ /*@null@*/ struct dirent *entry;
+	/*@only@*/ /*@null@*/ DIR *dir;
+	int fd, parent, count, error;
+
+	if (mport_db_count(mport->db, &count,
+		"SELECT COUNT(*) FROM temp.system_paths WHERE path=%Q AND kind=%d", EMPTY_DIR,
+		SYSTEM_DIRECTORY) != MPORT_OK)
+		RETURN_CURRENT_ERROR;
+	if (count == 0)
+		return MPORT_OK;
+	parent = openat(mport->rootfd, "var", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+	if (parent == -1)
+		RETURN_ERRORX(MPORT_ERR_FATAL, "Cannot open /var: %s", strerror(errno));
+	fd = openat(parent, "empty", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+	error = errno;
+	close(parent);
+	if (fd == -1)
+		RETURN_ERRORX(MPORT_ERR_FATAL, "Cannot open %s: %s", EMPTY_DIR, strerror(error));
+	if (fstat(mport->rootfd, &root) == -1 || fstat(fd, &st) == -1 || st.st_dev != root.st_dev ||
+	    st.st_uid != 0 || st.st_gid != 0 || (st.st_mode & ALLPERMS) != 0555) {
+		close(fd);
+		RETURN_ERRORX(MPORT_ERR_FATAL, "Unexpected metadata for %s", EMPTY_DIR);
+	}
+	dir = fdopendir(fd);
+	if (dir == NULL) {
+		error = errno;
+		close(fd);
+		RETURN_ERRORX(MPORT_ERR_FATAL, "Cannot read %s: %s", EMPTY_DIR, strerror(error));
+	}
+	/* Preserve local flags and seal the empty directory used for privilege separation. */
+	errno = 0;
+	while ((entry = readdir(dir)) != NULL) {
+		if (strcmp(entry->d_name, ".") != 0 && strcmp(entry->d_name, "..") != 0) {
+			closedir(dir);
+			RETURN_ERRORX(MPORT_ERR_FATAL, "%s contains unexpected files", EMPTY_DIR);
+		}
+	}
+	error = errno;
+	if (error == 0 && (st.st_flags & SF_IMMUTABLE) == 0 &&
+	    fchflags(fd, st.st_flags | SF_IMMUTABLE) == -1)
+		error = errno;
+	closedir(dir);
+	if (error != 0)
+		RETURN_ERRORX(MPORT_ERR_FATAL, "Cannot protect %s: %s", EMPTY_DIR, strerror(error));
+	return MPORT_OK;
+}
+
 static int
 finalize_system(/*@notnull@*/ mportInstance *mport)
 {
@@ -681,6 +742,8 @@ finalize_system(/*@notnull@*/ mportInstance *mport)
 		if (run_finalizer(args) != MPORT_OK)
 			RETURN_CURRENT_ERROR;
 	}
+	if (protect_empty_directory(mport) != MPORT_OK)
+		RETURN_CURRENT_ERROR;
 	return mport_setting_set(mport, UPDATE_STATE, "ready");
 }
 
