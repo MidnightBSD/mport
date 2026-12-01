@@ -23,4 +23,4 @@ jobs:
             mport install atf || true 
           run: |
             make
-            sudo kyua test -k tests/Kyuafile
+            kyua test -k tests/Kyuafile
