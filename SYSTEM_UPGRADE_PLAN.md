@@ -81,6 +81,14 @@ Run `/rescue/mport system-upgrade --boot-environment NAME catalog signature publ
 
 The command stages the verified bundles, creates a new clone of the current default boot environment, and applies and finalizes the update inside the clone. After unmounting the validated candidate it schedules a one-time boot. Reboot to test it, then use `bectl activate NAME` to keep the candidate or reboot again to return to the original default. Use `bectl activate -T` to cancel a scheduled trial before reboot. If the apply fails or is interrupted, use `bectl list` to find the retained candidate. Mount it for review, or unmount it and retry with a fresh name.
 
+### Kernel-first UFS2 update
+
+Start with a registered same-release system on a single UFS2 root filesystem with no additional mounts except `/dev`. `/rescue/mport system-upgrade --ufs-kernel catalog signature public-key` verifies and saves the complete update and checks the installed package set. It extracts the new kernel package into a private root, generates module hints, saves the old kernel and modules in `/boot/kernel.old`, and schedules the staged kernel for one boot with `nextboot`. The original default kernel, world, and package registrations stay in use until the second phase. The signed catalog, bundles, and trial token are saved in `/var/db/mport/system-ufs` so the update can finish without the source repository.
+
+Reboot into the staged kernel and use `/rescue/mport system-upgrade --ufs-world` in single-user mode with the root mounted read-write. The command verifies the kernel path, trial token, and signed kernel digest, then revalidates the saved catalog before applying it. Resolve configuration conflicts during the trial boot with `--ufs-resolve`, then repeat `--ufs-world` to complete finalization. A failed kernel trial can return to the original kernel and world on the next reboot. Recovery after interruption during world installation requires restoring the root and package registry from a verified backup on separate storage. [Command reference](mport/mport.1)
+
+The amd64 BIOS/GPT QEMU pilot used one UFS2 root partition. It verified the preserved kernel and modules in `kernel.old`, refusal to apply userland before the trial, and fallback on the next reboot when userland installation was skipped. It also verified module loading during the trial, rejection of a modified saved catalog, offline userland installation, configuration merge and conflict resolution, and reboot into the new default kernel. UEFI validation remains open.
+
 ## First milestone acceptance checks
 
 - Exercise fresh configuration installation, unchanged defaults, nonoverlapping and overlapping edits, an empty default, a missing ancestor, obsolete configs, and repeated upgrades after a conflict. Verify that pre-existing candidates, file permissions, and local edits survive retries. Cover symlink and hardlink handling in an isolated target root.

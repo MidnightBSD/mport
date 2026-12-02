@@ -12,6 +12,8 @@
 #include <err.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <fts.h>
+#include <kenv.h>
 #include <openssl/evp.h>
 #include <openssl/pem.h>
 #include <grp.h>
@@ -29,17 +31,61 @@
 #define UPDATE_STATE "system_upgrade_state"
 #define EMPTY_DIR "/var/empty"
 #define BECTL "/sbin/bectl"
+#define UFS_STAGE MPORT_INST_DIR "/system-ufs"
+#define UFS_TRIAL "/boot/mport-kernel."
+#define UFS_TOKEN "mport.ufs_token"
+#define UFS_TOKEN_LENGTH 32
+#define UFS_TOKEN_BYTES (UFS_TOKEN_LENGTH / 2)
+#define KERNEL_DIR "/boot/kernel"
+#define KERNEL_OLD "/boot/kernel.old"
 
 struct system_item {
 	/*@only@*/ mportPackageMeta *pkg;
 	int fd;
 	bool installed;
 	bool changed;
+	bool kernel_only;
 };
 
 static int
+save_catalog(int dir, /*@notnull@*/ const char *contents, size_t length,
+    /*@notnull@*/ const unsigned char *sig, size_t siglen, /*@notnull@*/ EVP_PKEY *public)
+{
+	const char *const filenames[] = { "catalog", "catalog.sig", "key.pem" };
+
+	for (size_t i = 0; i < nitems(filenames); i++) {
+		int fd = openat(
+		    dir, filenames[i], O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+		if (fd == -1)
+			RETURN_ERRORX(
+			    MPORT_ERR_FATAL, "Cannot save %s: %s", filenames[i], strerror(errno));
+		FILE *fp = fdopen(fd, "w");
+		if (fp == NULL) {
+			close(fd);
+			RETURN_ERROR(MPORT_ERR_FATAL, "Cannot open saved system catalog stream");
+		}
+		bool written;
+		switch (i) {
+		case 0:
+			written = fwrite(contents, 1, length, fp) == length;
+			break;
+		case 1:
+			written = fwrite(sig, 1, siglen, fp) == siglen;
+			break;
+		default:
+			written = PEM_write_PUBKEY(fp, public) == 1;
+			break;
+		}
+		bool synced = written && fflush(fp) == 0 && fsync(fd) == 0;
+		if (fclose(fp) != 0 || !synced)
+			RETURN_ERRORX(MPORT_ERR_FATAL, "Cannot save %s", filenames[i]);
+	}
+	return MPORT_OK;
+}
+
+static int
 verify_catalog(/*@notnull@*/ const char *catalog, /*@notnull@*/ const char *signature,
-    /*@notnull@*/ const char *key, /*@out@*/ char **contents)
+    /*@notnull@*/ const char *key, int cache, /*@out@*/ char **contents)
 {
 	unsigned char sig[8192];
 	char *data = NULL;
@@ -78,6 +124,8 @@ verify_catalog(/*@notnull@*/ const char *catalog, /*@notnull@*/ const char *sign
 		SET_ERROR(MPORT_ERR_FATAL, "System catalog signature verification failed");
 		goto done;
 	}
+	if (cache != -1 && save_catalog(cache, data, bytes, sig, siglen, public) != MPORT_OK)
+		goto done;
 	data[bytes] = '\0';
 	*contents = data;
 	data = NULL;
@@ -98,7 +146,8 @@ done:
 
 /* Stage a private copy so a published repository can change during an update. */
 static int
-stage_bundle(int source, /*@notnull@*/ const char *name, /*@notnull@*/ const char *digest,
+stage_bundle(int source, int cache, /*@notnull@*/ const char *name,
+    /*@notnull@*/ const char *digest,
     /*@out@*/ int *staged)
 {
 	char tmp[] = "/tmp/mport-system.XXXXXXXX";
@@ -111,8 +160,18 @@ stage_bundle(int source, /*@notnull@*/ const char *name, /*@notnull@*/ const cha
 		SET_ERRORX(MPORT_ERR_FATAL, "Missing or invalid system bundle %s", name);
 		goto done;
 	}
-	output = mkstemp(tmp);
-	if (output == -1 || unlink(tmp) == -1 || fcntl(output, F_SETFD, FD_CLOEXEC) == -1) {
+	if (cache == -1) {
+		output = mkstemp(tmp);
+		if (output != -1 &&
+		    (unlink(tmp) == -1 || fcntl(output, F_SETFD, FD_CLOEXEC) == -1)) {
+			close(output);
+			output = -1;
+		}
+	} else {
+		output =
+		    openat(cache, name, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+	}
+	if (output == -1) {
 		SET_ERRORX(
 		    MPORT_ERR_FATAL, "Cannot create private bundle stage: %s", strerror(errno));
 		goto done;
@@ -121,6 +180,11 @@ stage_bundle(int source, /*@notnull@*/ const char *name, /*@notnull@*/ const cha
 		goto done;
 	if (!mport_verify_hash_fd(output, digest)) {
 		SET_ERRORX(MPORT_ERR_FATAL, "System bundle digest mismatch: %s", name);
+		goto done;
+	}
+	if (cache != -1 && fsync(output) == -1) {
+		SET_ERRORX(MPORT_ERR_FATAL, "Cannot sync saved system bundle %s: %s", name,
+		    strerror(errno));
 		goto done;
 	}
 	*staged = output;
@@ -180,7 +244,10 @@ check_target_path(/*@notnull@*/ mportInstance *mport, /*@notnull@*/ const char *
 	*exists = false;
 	*current = (struct stat) { 0 };
 	if (strcmp(path, MPORT_INST_DIR) == 0 || mport_starts_with(MPORT_INST_DIR "/", path) ||
-	    strcmp(path, "/dev") == 0 || mport_starts_with("/dev/", path))
+	    strcmp(path, "/dev") == 0 || mport_starts_with("/dev/", path) ||
+	    strcmp(path, KERNEL_OLD) == 0 || mport_starts_with(KERNEL_OLD "/", path) ||
+	    mport_starts_with(KERNEL_OLD ".", path) || mport_starts_with(UFS_TRIAL, path) ||
+	    strcmp(path, "/boot/nextboot.conf") == 0)
 		RETURN_ERRORX(MPORT_ERR_FATAL, "Reserved system path %s", path);
 	if (fstat(mport->rootfd, &root) == -1)
 		RETURN_ERROR(MPORT_ERR_FATAL, strerror(errno));
@@ -322,13 +389,14 @@ verify_payload(/*@notnull@*/ mportBundleRead *bundle, /*@notnull@*/ const char *
 
 static int
 inspect_assets(/*@notnull@*/ mportInstance *mport, /*@notnull@*/ mportBundleRead *bundle,
-    /*@notnull@*/ const struct system_item *item, bool preview)
+    /*@notnull@*/ struct system_item *item, bool preview)
 {
 	sqlite3_stmt *stmt = NULL;
 	struct archive_entry *entry;
 	char path[FILENAME_MAX];
 	int result = MPORT_ERR_FATAL, rc;
 	const char *pkg = item->pkg->name;
+	item->kernel_only = true;
 
 	if (mport_db_prepare(mport->db, &stmt,
 		"SELECT type,data,checksum,owner,grp,mode FROM stub.assets WHERE pkg=%Q ORDER BY rowid",
@@ -359,6 +427,9 @@ inspect_assets(/*@notnull@*/ mportInstance *mport, /*@notnull@*/ mportBundleRead
 		}
 		if (mport_config_path("/", data, path, sizeof(path)) != MPORT_OK)
 			goto done;
+		if (!mport_starts_with(KERNEL_DIR "/", path) &&
+		    !(directory && (strcmp(path, KERNEL_DIR) == 0 || strcmp(path, "/boot") == 0)))
+			item->kernel_only = false;
 		if (directory) {
 			if (check_target_path(mport, path, SYSTEM_DIRECTORY, &live, &exists) !=
 			    MPORT_OK)
@@ -405,6 +476,8 @@ inspect_assets(/*@notnull@*/ mportInstance *mport, /*@notnull@*/ mportBundleRead
 			SET_ERRORX(MPORT_ERR_FATAL, "Unexpected system payload for %s", path);
 			goto done;
 		}
+		if (kind == SYSTEM_CONFIG || kind == SYSTEM_SYMLINK)
+			item->kernel_only = false;
 		if (digest == NULL || strlen(digest) != 64) {
 			SET_ERRORX(MPORT_ERR_FATAL, "Missing system payload digest for %s", path);
 			goto done;
@@ -780,7 +853,7 @@ free_system_items(/*@notnull@*/ struct system_item items[], size_t n)
 
 static int
 prepare_system_catalog(/*@notnull@*/ const char *catalog, /*@notnull@*/ const char *signature,
-    /*@notnull@*/ const char *key, /*@notnull@*/ struct system_item items[],
+    /*@notnull@*/ const char *key, int cache, /*@notnull@*/ struct system_item items[],
     /*@out@*/ size_t *n)
 {
 	/*@only@*/ char *contents = NULL, *parent = NULL, *cursor, *line;
@@ -795,7 +868,7 @@ prepare_system_catalog(/*@notnull@*/ const char *catalog, /*@notnull@*/ const ch
 	    expected, sizeof(expected), "MPORT-SYSTEM-1 %s %s", host.release, host.machine);
 	if (printed < 0 || (size_t)printed >= sizeof(expected))
 		RETURN_ERROR(MPORT_ERR_FATAL, "Invalid system catalog target");
-	if (verify_catalog(catalog, signature, key, &contents) != MPORT_OK)
+	if (verify_catalog(catalog, signature, key, cache, &contents) != MPORT_OK)
 		goto done;
 	cursor = contents;
 	line = strsep(&cursor, "\n");
@@ -821,7 +894,7 @@ prepare_system_catalog(/*@notnull@*/ const char *catalog, /*@notnull@*/ const ch
 			goto done;
 		}
 		*name++ = '\0';
-		if (stage_bundle(repo, name, line, &items[*n].fd) != MPORT_OK)
+		if (stage_bundle(repo, cache, name, line, &items[*n].fd) != MPORT_OK)
 			goto done;
 		++*n;
 	}
@@ -839,30 +912,276 @@ done:
 	return result;
 }
 
+struct ufs_update {
+	/*@observer@*/ const char *token;
+	bool stage_kernel;
+	bool trial_scheduled;
+};
+
+/* The loader receives the unique transaction token only on the trial boot. */
+static int
+check_ufs_kernel(/*@notnull@*/ const struct ufs_update *ufs, /*@notnull@*/ const char *digest)
+{
+	const char *token = ufs->token;
+	char expected[sizeof(UFS_TRIAL) + UFS_TOKEN_LENGTH + sizeof("/kernel")];
+	char running[PATH_MAX], loaded_token[UFS_TOKEN_LENGTH + 2];
+	size_t len = sizeof(running);
+
+	(void)snprintf(expected, sizeof(expected), "%s%s/kernel", UFS_TRIAL, token);
+	if (sysctlbyname("kern.bootfile", running, &len, NULL, 0) == -1 ||
+	    strcmp(running, expected) != 0 ||
+	    kenv(KENV_GET, UFS_TOKEN, loaded_token, sizeof(loaded_token)) != UFS_TOKEN_LENGTH + 1 ||
+	    strcmp(loaded_token, token) != 0)
+		RETURN_ERROR(MPORT_ERR_FATAL,
+		    "Reboot into the staged system kernel before updating userland");
+	if (!live_payload_matches(expected, SYSTEM_REGULAR, digest))
+		RETURN_ERROR(
+		    MPORT_ERR_FATAL, "The trial kernel no longer matches the signed system update");
+	return MPORT_OK;
+}
+
+static int
+sync_kernel_tree(/*@notnull@*/ char *path)
+{
+	char *paths[] = { path, NULL };
+	FTS *tree = fts_open(paths, FTS_PHYSICAL | FTS_NOCHDIR | FTS_XDEV, NULL);
+	FTSENT *ent;
+	int error = 0;
+
+	if (tree == NULL)
+		RETURN_ERRORX(MPORT_ERR_FATAL, "Cannot inspect kernel directory %s: %s", path,
+		    strerror(errno));
+	for (;;) {
+		errno = 0;
+		ent = fts_read(tree);
+		if (ent == NULL) {
+			error = errno;
+			break;
+		}
+		if (ent->fts_info == FTS_ERR || ent->fts_info == FTS_DNR ||
+		    ent->fts_info == FTS_NS) {
+			error = ent->fts_errno;
+			break;
+		}
+		if (ent->fts_info != FTS_F && ent->fts_info != FTS_DP)
+			continue;
+		int fd = open(ent->fts_accpath, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+		if (fd == -1 || fsync(fd) == -1)
+			error = errno;
+		if (fd != -1)
+			close(fd);
+		if (error != 0)
+			break;
+	}
+	if (fts_close(tree) == -1 && error == 0)
+		error = errno;
+	if (error != 0)
+		RETURN_ERRORX(
+		    MPORT_ERR_FATAL, "Cannot sync kernel directory %s: %s", path, strerror(error));
+	return MPORT_OK;
+}
+
+static int
+install_trial_kernel(/*@notnull@*/ const char *root, /*@notnull@*/ struct system_item *kernel,
+    mportVerbosity verbosity)
+{
+	(void)fflush(NULL);
+	pid_t pid = fork();
+	if (pid == -1)
+		RETURN_ERRORX(MPORT_ERR_FATAL, "Cannot start kernel staging: %s", strerror(errno));
+	if (pid != 0)
+		return wait_command(pid, "Kernel staging");
+
+	if (chdir(root) == -1 || chroot(".") == -1 || chdir("/") == -1 ||
+	    mkdir("/tmp", 0700) == -1 || mkdir("/var", 0755) == -1 ||
+	    mkdir("/var/db", 0755) == -1 || mkdir("/boot", 0755) == -1 ||
+	    mkdir(KERNEL_DIR, 0755) == -1) {
+		warn("Cannot prepare kernel staging root");
+		_exit(EXIT_FAILURE);
+	}
+	/*@only@*/ mportInstance *target = mport_instance_new();
+	if (target == NULL)
+		_exit(EXIT_FAILURE);
+	int result = mport_instance_init(target, NULL, NULL, true, verbosity);
+	target->systemTransaction = true;
+	kernel->installed = false;
+	if (result == MPORT_OK)
+		result = apply_item(target, kernel);
+	if (result != MPORT_OK)
+		warnx("%s", mport_err_string());
+	int closed = mport_instance_free(target);
+	(void)fflush(NULL);
+	_exit(result == MPORT_OK && closed == MPORT_OK ? EXIT_SUCCESS : EXIT_FAILURE);
+}
+
+static int
+check_nextboot(void)
+{
+	static const char disabled[] = "nextboot_enable=\"NO\"";
+	char line[sizeof(disabled)];
+	int fd = open("/boot/nextboot.conf", O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+	if (fd == -1 && errno == ENOENT)
+		return MPORT_OK;
+	if (fd == -1)
+		RETURN_ERRORX(MPORT_ERR_FATAL, "Cannot inspect nextboot.conf: %s", strerror(errno));
+	struct stat st;
+	ssize_t n =
+	    fstat(fd, &st) == 0 && S_ISREG(st.st_mode) ? read(fd, line, sizeof(disabled) - 1) : -1;
+	close(fd);
+	if (n != sizeof(disabled) - 1 || memcmp(line, disabled, sizeof(disabled) - 1) != 0)
+		RETURN_ERROR(MPORT_ERR_FATAL, "A nextboot configuration is already pending");
+	return MPORT_OK;
+}
+
+static int
+stage_ufs_kernel(/*@notnull@*/ struct system_item *kernel,
+    /*@notnull@*/ struct ufs_update *ufs, mportVerbosity verbosity)
+{
+	const char *token = ufs->token;
+	char scratch[] = "/boot/.mport-ufs.XXXXXXXX";
+	char installed[sizeof(scratch) + sizeof(KERNEL_DIR)];
+	char backup[sizeof(scratch) + sizeof("/fallback")];
+	char trial[sizeof(UFS_TRIAL) + UFS_TOKEN_LENGTH],
+	    previous[sizeof(KERNEL_OLD ".") + UFS_TOKEN_LENGTH];
+	char env[sizeof(UFS_TOKEN "=") + UFS_TOKEN_LENGTH];
+	char bootfile[PATH_MAX];
+	size_t len = sizeof(bootfile);
+	char *const copy[] = { "/bin/cp", "-a", KERNEL_DIR, backup, NULL };
+	char *const hints[] = { "/usr/sbin/kldxref", installed, NULL };
+	char *const next[] = { "/sbin/nextboot", "-k", trial + sizeof("/boot/") - 1, "-e", env,
+		NULL };
+	struct stat st;
+	int result = MPORT_ERR_FATAL;
+
+	if (sysctlbyname("kern.bootfile", bootfile, &len, NULL, 0) == -1 ||
+	    strcmp(bootfile, KERNEL_DIR "/kernel") != 0)
+		RETURN_ERROR(
+		    MPORT_ERR_FATAL, "Boot the default kernel before staging a UFS update");
+	if (check_nextboot() != MPORT_OK)
+		RETURN_CURRENT_ERROR;
+	int boot = open("/boot", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+	if (boot == -1)
+		RETURN_ERRORX(MPORT_ERR_FATAL, "Cannot open /boot: %s", strerror(errno));
+	if (mkdtemp(scratch) == NULL) {
+		SET_ERRORX(
+		    MPORT_ERR_FATAL, "Cannot create kernel staging root: %s", strerror(errno));
+		goto done;
+	}
+	(void)snprintf(installed, sizeof(installed), "%s%s", scratch, KERNEL_DIR);
+	(void)snprintf(backup, sizeof(backup), "%s/fallback", scratch);
+	(void)snprintf(trial, sizeof(trial), "%s%s", UFS_TRIAL, token);
+	(void)snprintf(previous, sizeof(previous), "%s.%s", KERNEL_OLD, token);
+	(void)snprintf(env, sizeof(env), "%s=%s", UFS_TOKEN, token);
+
+	if (install_trial_kernel(scratch, kernel, verbosity) != MPORT_OK ||
+	    run_command(hints) != MPORT_OK || run_command(copy) != MPORT_OK ||
+	    sync_kernel_tree(installed) != MPORT_OK || sync_kernel_tree(backup) != MPORT_OK)
+		goto cleanup;
+	if (lstat(KERNEL_OLD, &st) == 0) {
+		if (!S_ISDIR(st.st_mode) || rename(KERNEL_OLD, previous) == -1) {
+			SET_ERROR(
+			    MPORT_ERR_FATAL, "Cannot preserve the existing kernel.old directory");
+			goto cleanup;
+		}
+	} else if (errno != ENOENT) {
+		SET_ERRORX(MPORT_ERR_FATAL, "Cannot inspect kernel.old: %s", strerror(errno));
+		goto cleanup;
+	}
+	if (rename(backup, KERNEL_OLD) == -1 || rename(installed, trial) == -1 ||
+	    fsync(boot) == -1) {
+		SET_ERRORX(MPORT_ERR_FATAL, "Cannot publish trial and fallback kernels: %s",
+		    strerror(errno));
+		goto cleanup;
+	}
+	if (check_nextboot() != MPORT_OK || run_command(next) != MPORT_OK)
+		goto cleanup;
+	ufs->trial_scheduled = true;
+	if (fsync(boot) == -1) {
+		SET_ERRORX(
+		    MPORT_ERR_FATAL, "Cannot sync the scheduled kernel trial: %s", strerror(errno));
+		goto cleanup;
+	}
+	result = MPORT_OK;
+
+cleanup:
+	if (mport_rmtree(scratch) != MPORT_OK)
+		warnx("Kernel staging files remain under %s", scratch);
+done:
+	close(boot);
+	return result;
+}
+
+static int
+check_ufs_plan(/*@notnull@*/ mportInstance *mport, /*@notnull@*/ struct system_item items[],
+    size_t n, /*@notnull@*/ struct ufs_update *ufs)
+{
+	sqlite3_stmt *stmt = NULL;
+	if (mport_db_prepare(mport->db, &stmt,
+		"SELECT pkg,digest FROM temp.system_paths WHERE path=%Q AND kind=%d",
+		KERNEL_DIR "/kernel", SYSTEM_REGULAR) != MPORT_OK)
+		RETURN_CURRENT_ERROR;
+	if (sqlite3_step(stmt) != SQLITE_ROW) {
+		sqlite3_finalize(stmt);
+		RETURN_ERROR(MPORT_ERR_FATAL, "The catalog must contain a complete kernel package");
+	}
+	char name[NAME_MAX + 1], digest[65];
+	strlcpy(name, (const char *)sqlite3_column_text(stmt, 0), sizeof(name));
+	strlcpy(digest, (const char *)sqlite3_column_text(stmt, 1), sizeof(digest));
+	sqlite3_finalize(stmt);
+	int count;
+	if (mport_db_count(mport->db, &count,
+		"SELECT COUNT(*) FROM temp.system_paths WHERE path GLOB '/boot/kernel/*' AND pkg!=%Q",
+		name) != MPORT_OK)
+		RETURN_CURRENT_ERROR;
+	if (count != 0)
+		RETURN_ERROR(MPORT_ERR_FATAL,
+		    "The UFS trial requires one package for the kernel and its modules");
+	for (size_t i = 0; i < n; i++) {
+		struct system_item *kernel = &items[i];
+		if (strcmp(kernel->pkg->name, name) != 0)
+			continue;
+		if (!kernel->kernel_only || !kernel->installed)
+			RETURN_ERROR(MPORT_ERR_FATAL,
+			    "The UFS trial requires an installed kernel-only package");
+		if (!ufs->stage_kernel)
+			return check_ufs_kernel(ufs, digest);
+		if (!kernel->changed ||
+		    live_payload_matches(KERNEL_DIR "/kernel", SYSTEM_REGULAR, digest))
+			RETURN_ERROR(MPORT_ERR_FATAL, "The UFS trial requires a new kernel build");
+		return stage_ufs_kernel(kernel, ufs, mport->verbosity);
+	}
+	RETURN_ERROR(MPORT_ERR_FATAL, "Cannot find the signed kernel package");
+}
+
 static int
 apply_system_catalog(/*@notnull@*/ mportInstance *mport,
-    /*@notnull@*/ struct system_item items[], size_t n, bool dry_run, bool bootstrap)
+    /*@notnull@*/ struct system_item items[], size_t n, bool dry_run, bool bootstrap,
+    /*@null@*/ struct ufs_update *ufs)
 {
 	/*@only@*/ char *state = NULL;
 	struct utsname host;
 	struct stat root, dbdir;
-	int lock, installed, result = MPORT_ERR_FATAL;
+	int lock = -1, installed, result = MPORT_ERR_FATAL;
 	bool context = mport->systemTransaction;
 
 	if (uname(&host) == -1)
 		RETURN_ERROR(MPORT_ERR_FATAL, strerror(errno));
-	lock = open(MPORT_INST_DIR, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-	if (lock == -1 || flock(lock, LOCK_EX | LOCK_NB) == -1 ||
-	    fstat(mport->rootfd, &root) == -1 || fstat(lock, &dbdir) == -1 ||
-	    dbdir.st_dev != root.st_dev) {
-		SET_ERROR(MPORT_ERR_FATAL,
-		    "System updater could not lock a registry on the target filesystem");
-		goto done;
+	if (ufs == NULL) {
+		lock = open(MPORT_INST_DIR, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+		if (lock == -1 || flock(lock, LOCK_EX | LOCK_NB) == -1 ||
+		    fstat(mport->rootfd, &root) == -1 || fstat(lock, &dbdir) == -1 ||
+		    dbdir.st_dev != root.st_dev) {
+			SET_ERROR(MPORT_ERR_FATAL,
+			    "System updater could not lock a registry on the target filesystem");
+			goto done;
+		}
 	}
 	state = mport_setting_get(mport, UPDATE_STATE);
 	if (state != NULL && strcmp(state, "applying") == 0) {
 		SET_ERROR(MPORT_ERR_FATAL,
-		    "Interrupted system update; restore or discard this candidate root");
+		    ufs != NULL ?
+			"Interrupted UFS userland update; restore the root and package registry from backup" :
+			"Interrupted system update; restore or discard this candidate root");
 		goto done;
 	}
 	if (mport_db_count(mport->db, &installed, "SELECT COUNT(*) FROM packages WHERE type=%d",
@@ -907,6 +1226,12 @@ apply_system_catalog(/*@notnull@*/ mportInstance *mport,
 	}
 	if (check_plan(mport) != MPORT_OK)
 		goto done;
+	if (ufs != NULL) {
+		result = check_ufs_plan(mport, items, n, ufs);
+		if (result != MPORT_OK || ufs->stage_kernel)
+			goto done;
+		result = MPORT_ERR_FATAL;
+	}
 	if (dry_run) {
 		result = MPORT_OK;
 		goto done;
@@ -941,9 +1266,9 @@ mport_system_upgrade(/*@notnull@*/ mportInstance *mport, /*@notnull@*/ const cha
 
 	if (*mport->root != '\0')
 		RETURN_ERROR(MPORT_ERR_FATAL, "The system updater must run inside the target root");
-	result = prepare_system_catalog(catalog, signature, key, items, &n);
+	result = prepare_system_catalog(catalog, signature, key, -1, items, &n);
 	if (result == MPORT_OK)
-		result = apply_system_catalog(mport, items, n, dry_run, bootstrap);
+		result = apply_system_catalog(mport, items, n, dry_run, bootstrap, NULL);
 	free_system_items(items, n);
 	return result;
 }
@@ -1011,12 +1336,179 @@ check_live_mounts(/*@notnull@*/ const struct statfs *root)
 		else if (strcmp(mount->f_mntonname, "/dev") != 0 ||
 		    strcmp(mount->f_fstypename, "devfs") != 0)
 			RETURN_ERRORX(MPORT_ERR_FATAL,
-			    "Boot environment updates require a single ZFS root filesystem; found %s",
-			    mount->f_mntonname);
+			    "System updates require a single %s root filesystem; found %s",
+			    root->f_fstypename, mount->f_mntonname);
 	}
 	if (!found)
-		RETURN_ERROR(MPORT_ERR_FATAL, "Cannot confirm the live ZFS root mount");
+		RETURN_ERROR(MPORT_ERR_FATAL, "Cannot confirm the live root mount");
 	return MPORT_OK;
+}
+
+static int
+lock_ufs_registry(/*@notnull@*/ mportInstance *mport)
+{
+	struct statfs fs;
+	struct stat root, dbdir;
+	int jailed;
+	size_t len = sizeof(jailed);
+
+	if (geteuid() != 0 || sysctlbyname("security.jail.jailed", &jailed, &len, NULL, 0) == -1 ||
+	    jailed || *mport->root != '\0') {
+		SET_ERROR(MPORT_ERR_FATAL, "UFS system updates require root on the host");
+		return -1;
+	}
+	if (fstatfs(mport->rootfd, &fs) == -1 || strcmp(fs.f_fstypename, "ufs") != 0) {
+		SET_ERROR(MPORT_ERR_FATAL, "UFS system updates require a UFS root");
+		return -1;
+	}
+	if (check_live_mounts(&fs) != MPORT_OK || mport_require_writable(mport) != MPORT_OK)
+		return -1;
+	int fd = open(MPORT_INST_DIR, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+	if (fd == -1 || flock(fd, LOCK_EX | LOCK_NB) == -1 || fstat(mport->rootfd, &root) == -1 ||
+	    fstat(fd, &dbdir) == -1 || root.st_dev != dbdir.st_dev) {
+		if (fd != -1)
+			close(fd);
+		SET_ERROR(MPORT_ERR_FATAL, "Cannot lock the package registry on the UFS root");
+		return -1;
+	}
+	return fd;
+}
+
+static int
+open_ufs_stage(int registry)
+{
+	struct stat dir, dbdir;
+	int fd = openat(registry, "system-ufs", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+
+	if (fd == -1) {
+		SET_ERROR(MPORT_ERR_FATAL, "No readable staged UFS system update");
+		return -1;
+	}
+	if (fstat(fd, &dir) == -1 || fstat(registry, &dbdir) == -1 || dir.st_dev != dbdir.st_dev ||
+	    dir.st_uid != 0 || (dir.st_mode & ALLPERMS) != 0700) {
+		close(fd);
+		SET_ERROR(
+		    MPORT_ERR_FATAL, "Invalid permissions or filesystem for the UFS update stage");
+		return -1;
+	}
+	return fd;
+}
+
+static int
+stage_token(int cache, /*@out@*/ char *token, bool create)
+{
+	struct stat st;
+	int fd;
+	bool ok;
+
+	if (create) {
+		static const char digits[] = "0123456789abcdef";
+		unsigned char random[UFS_TOKEN_BYTES];
+		arc4random_buf(random, sizeof(random));
+		for (size_t i = 0; i < sizeof(random); i++) {
+			token[2 * i] = digits[random[i] >> 4];
+			token[2 * i + 1] = digits[random[i] & 0xf];
+		}
+		fd = openat(cache, "token", O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+		if (fd == -1)
+			RETURN_ERROR(MPORT_ERR_FATAL, "Cannot create the UFS trial token");
+		ok = write(fd, token, UFS_TOKEN_LENGTH) == UFS_TOKEN_LENGTH && fsync(fd) == 0;
+	} else {
+		fd = openat(cache, "token", O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+		if (fd == -1)
+			RETURN_ERROR(MPORT_ERR_FATAL, "The staged UFS update has no trial token");
+		ok = fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size == UFS_TOKEN_LENGTH &&
+		    read(fd, token, UFS_TOKEN_LENGTH) == UFS_TOKEN_LENGTH;
+	}
+	close(fd);
+	token[UFS_TOKEN_LENGTH] = '\0';
+	if (!ok || strspn(token, "0123456789abcdef") != UFS_TOKEN_LENGTH)
+		RETURN_ERROR(MPORT_ERR_FATAL, "Invalid UFS trial token");
+	return MPORT_OK;
+}
+
+int
+mport_system_upgrade_ufs(/*@notnull@*/ mportInstance *mport, /*@null@*/ const char *catalog,
+    /*@null@*/ const char *signature, /*@null@*/ const char *key)
+{
+	struct system_item items[PACKAGE_LIMIT] = { 0 };
+	char token[UFS_TOKEN_LENGTH + 1];
+	struct ufs_update ufs = { .token = token, .stage_kernel = catalog != NULL };
+	bool created = false;
+	size_t n = 0;
+	int lock = lock_ufs_registry(mport), cache = -1, result = MPORT_ERR_FATAL;
+
+	if (lock == -1)
+		RETURN_CURRENT_ERROR;
+	if (ufs.stage_kernel) {
+		if (signature == NULL || key == NULL) {
+			SET_ERROR(
+			    MPORT_ERR_FATAL, "A catalog signature and public key are required");
+			goto done;
+		}
+		if (mkdirat(lock, "system-ufs", 0700) == -1) {
+			SET_ERRORX(MPORT_ERR_FATAL, "Cannot start a new UFS update at %s: %s",
+			    UFS_STAGE, strerror(errno));
+			goto done;
+		}
+		created = true;
+	} else {
+		catalog = UFS_STAGE "/catalog";
+		signature = UFS_STAGE "/catalog.sig";
+		key = UFS_STAGE "/key.pem";
+	}
+	cache = open_ufs_stage(lock);
+	if (cache == -1 || stage_token(cache, token, ufs.stage_kernel) != MPORT_OK ||
+	    prepare_system_catalog(
+		catalog, signature, key, ufs.stage_kernel ? cache : -1, items, &n) != MPORT_OK)
+		goto done;
+	if (ufs.stage_kernel && (fsync(cache) == -1 || fsync(lock) == -1)) {
+		SET_ERRORX(
+		    MPORT_ERR_FATAL, "Cannot sync the staged UFS update: %s", strerror(errno));
+		goto done;
+	}
+	result = apply_system_catalog(mport, items, n, false, false, &ufs);
+	if (result == MPORT_OK && ufs.stage_kernel)
+		mport_call_msg_cb(mport,
+		    "Kernel trial scheduled. Reboot, then run /rescue/mport system-upgrade --ufs-world.");
+
+done:
+	if (cache != -1)
+		close(cache);
+	if ((created && result != MPORT_OK && !ufs.trial_scheduled) ||
+	    (!ufs.stage_kernel && result == MPORT_OK)) {
+		char message[MPORT_ERROR_MESSAGE_MAX];
+		strlcpy(message, mport_err_string(), sizeof(message));
+		if (mport_rmtree(UFS_STAGE) != MPORT_OK)
+			warnx("Staged system update files remain under %s", UFS_STAGE);
+		if (result != MPORT_OK)
+			mport_set_err(result, message);
+	}
+	free_system_items(items, n);
+	close(lock);
+	return result;
+}
+
+int
+mport_system_upgrade_ufs_resolve(/*@notnull@*/ mportInstance *mport, /*@notnull@*/ const char *path)
+{
+	int lock = lock_ufs_registry(mport);
+	if (lock == -1)
+		RETURN_CURRENT_ERROR;
+	int cache = open_ufs_stage(lock);
+	int result = MPORT_ERR_FATAL;
+	if (cache != -1) {
+		/*@only@*/ char *state = mport_setting_get(mport, UPDATE_STATE);
+		if (state != NULL && strcmp(state, "pending") == 0)
+			result = mport_config_resolve(mport, path);
+		else
+			result =
+			    SET_ERROR(MPORT_ERR_FATAL, "No UFS configuration conflicts to resolve");
+		free(state);
+		close(cache);
+	}
+	close(lock);
+	return result;
 }
 
 static int
@@ -1142,7 +1634,7 @@ apply_boot_environment(int fd, int live_registry, /*@notnull@*/ struct system_it
 	if (result == MPORT_OK)
 		result = mport_require_writable(mport);
 	if (result == MPORT_OK)
-		result = apply_system_catalog(mport, items, n, false, false);
+		result = apply_system_catalog(mport, items, n, false, false, NULL);
 	if (result != MPORT_OK)
 		warnx("%s", mport_err_string());
 	int close_result = mport_instance_free(mport);
@@ -1196,7 +1688,7 @@ mport_system_upgrade_bootenv(/*@notnull@*/ char *name, /*@notnull@*/ const char 
 		goto done;
 	}
 	if (check_boot_environments(current, name, false) != MPORT_OK ||
-	    prepare_system_catalog(catalog, signature, key, items, &n) != MPORT_OK ||
+	    prepare_system_catalog(catalog, signature, key, -1, items, &n) != MPORT_OK ||
 	    snapshot_registry(lock, &before) != MPORT_OK)
 		goto done;
 	if (run_command(create) != MPORT_OK)

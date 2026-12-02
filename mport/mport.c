@@ -343,6 +343,10 @@ main(int argc, char *argv[])
 	argv += optind;
 
 	bool system_command = argc > 0 && strcmp(argv[0], "system-upgrade") == 0;
+	bool ufs_kernel = system_command && argc > 1 && strcmp(argv[1], "--ufs-kernel") == 0;
+	bool ufs_world = system_command && argc > 1 && strcmp(argv[1], "--ufs-world") == 0;
+	bool ufs_resolve = system_command && argc > 1 && strcmp(argv[1], "--ufs-resolve") == 0;
+	bool ufs_command = ufs_kernel || ufs_world || ufs_resolve;
 	if (system_command) {
 		int jailed = 0;
 		size_t len = sizeof(jailed);
@@ -357,7 +361,14 @@ main(int argc, char *argv[])
 				errx(EXIT_FAILURE, "%s", mport_err_string());
 			return EXIT_SUCCESS;
 		}
-		if (chroot_path == NULL &&
+		if (ufs_command &&
+		    (chroot_path != NULL ||
+			argc !=
+			    (ufs_kernel		? 5 :
+				    ufs_resolve ? 3 :
+						  2)))
+			errx(EXIT_FAILURE, "Invalid arguments for system-upgrade %s", argv[1]);
+		if (!ufs_command && chroot_path == NULL &&
 		    (sysctlbyname("security.jail.jailed", &jailed, &len, NULL, 0) == -1 || !jailed))
 			errx(EXIT_FAILURE,
 			    "system-upgrade requires a jail or -c with an inactive target root");
@@ -579,7 +590,14 @@ main(int argc, char *argv[])
 		loadIndex(mport);
 		resultCode = mport_upgrade(mport);
 	} else if (system_command) {
-		resultCode = system_upgrade_command(mport, argc, argv);
+		if (ufs_kernel)
+			resultCode = mport_system_upgrade_ufs(mport, argv[2], argv[3], argv[4]);
+		else if (ufs_world)
+			resultCode = mport_system_upgrade_ufs(mport, NULL, NULL, NULL);
+		else if (ufs_resolve)
+			resultCode = mport_system_upgrade_ufs_resolve(mport, argv[2]);
+		else
+			resultCode = system_upgrade_command(mport, argc, argv);
 		if (resultCode != MPORT_OK)
 			warnx("%s", mport_err_string());
 	} else if (!strcmp(cmd, "annotate")) {
@@ -1184,6 +1202,9 @@ usage(void)
 	    "    upgrade                     Upgrade all outdated packages\n"
 	    "    system-upgrade [-n] [--bootstrap] catalog signature key\n"
 	    "    system-upgrade --boot-environment name catalog signature key\n"
+	    "    system-upgrade --ufs-kernel catalog signature key\n"
+	    "    system-upgrade --ufs-world\n"
+	    "    system-upgrade --ufs-resolve path\n"
 	    "    system-upgrade --resolve path\n"
 	    "    autoremove                  Remove automatically installed packages\n"
 	    "    clean                       Clean package cache\n"
