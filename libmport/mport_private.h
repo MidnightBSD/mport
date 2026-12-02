@@ -96,6 +96,10 @@ int mport_system_upgrade(/*@notnull@*/ mportInstance *, /*@notnull@*/ const char
 int mport_system_upgrade_bootenv(/*@notnull@*/ char *, /*@notnull@*/ const char *,
     /*@notnull@*/ const char *, /*@notnull@*/ const char *, mportVerbosity);
 
+int mport_system_upgrade_ufs(/*@notnull@*/ mportInstance *, /*@null@*/ const char *,
+    /*@null@*/ const char *, /*@null@*/ const char *);
+int mport_system_upgrade_ufs_resolve(/*@notnull@*/ mportInstance *, /*@notnull@*/ const char *);
+
 /* schema */
 int mport_generate_master_schema(sqlite3 *);
 int mport_generate_stub_schema(mportInstance *, sqlite3 *);
