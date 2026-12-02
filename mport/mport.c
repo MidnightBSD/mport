@@ -348,6 +348,15 @@ main(int argc, char *argv[])
 		size_t len = sizeof(jailed);
 		if (geteuid() != 0)
 			errx(EXIT_FAILURE, "system-upgrade requires root");
+		if (argc > 1 && strcmp(argv[1], "--boot-environment") == 0) {
+			if (chroot_path != NULL || argc != 6)
+				errx(EXIT_FAILURE,
+				    "Usage: system-upgrade --boot-environment name catalog signature key");
+			if (mport_system_upgrade_bootenv(argv[2], argv[3], argv[4], argv[5],
+				mport_verbosity(quiet, verbose, brief)) != MPORT_OK)
+				errx(EXIT_FAILURE, "%s", mport_err_string());
+			return EXIT_SUCCESS;
+		}
 		if (chroot_path == NULL &&
 		    (sysctlbyname("security.jail.jailed", &jailed, &len, NULL, 0) == -1 || !jailed))
 			errx(EXIT_FAILURE,
@@ -1174,6 +1183,7 @@ usage(void)
 	    "    update [package]            Update installed package(s)\n"
 	    "    upgrade                     Upgrade all outdated packages\n"
 	    "    system-upgrade [-n] [--bootstrap] catalog signature key\n"
+	    "    system-upgrade --boot-environment name catalog signature key\n"
 	    "    system-upgrade --resolve path\n"
 	    "    autoremove                  Remove automatically installed packages\n"
 	    "    clean                       Clean package cache\n"

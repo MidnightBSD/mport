@@ -199,6 +199,11 @@
 .Pp
 .Nm
 .Cm system-upgrade
+.Fl -boot-environment Ar name
+.Ar catalog signature public-key
+.Pp
+.Nm
+.Cm system-upgrade
 .Fl -resolve Ar path
 .Pp
 .Nm
@@ -689,9 +694,35 @@ Review and edit the live file, run
 .Cm system-upgrade Fl -resolve Ar path ,
 and rerun the signed update to complete validation.
 Restore or discard the inactive root after an interrupted apply.
-For a boot environment, use
+.Pp
+On a ZFS host, run
+.Cm system-upgrade Fl -boot-environment Ar name catalog signature public-key
+as root to clone the running environment, apply the signed update in the clone,
+and schedule a one-time boot with
+.Xr bectl 8 .
+Catalog, signature, and key paths are evaluated on the running system.
+Use a new environment name and an already registered base system on a single
+ZFS root filesystem with no other mounts except
+.Pa /dev .
+The running environment must be the permanent boot default with no trial
+pending.
+Stop package and configuration changes before staging and keep them paused
+until the trial has been accepted or discarded.
+.Pp
+Reboot to try the candidate.
+A later reboot returns to the previous default unless the administrator promotes
+the candidate with
+.Cm bectl activate Ar name .
+To cancel a scheduled trial, run
+.Cm bectl activate Fl T .
+An application error or unresolved configuration conflict leaves the candidate
+available for inspection.
+After an interruption, inspect the boot environments with
+.Cm bectl list ,
+unmount the failed candidate if necessary, and choose a new name when retrying.
+To review a retained candidate manually, use
 .Xr bectl 8
-to mount the candidate before applying and to activate it after successful validation.
+to mount it and use the prepared-root workflow above.
 .It Cm verify Oo Fl d Oc Oo Fl r Oc Op Ar package ...
 Verify that installed package files have not been deleted or modified.
 If package names are provided, verify only those packages.

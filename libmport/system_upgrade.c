@@ -1,12 +1,15 @@
 /* SPDX-License-Identifier: BSD-2-Clause */
 
 #include <sys/file.h>
+#include <sys/mount.h>
 #include <sys/stat.h>
+#include <sys/sysctl.h>
 #include <sys/utsname.h>
 #include <sys/wait.h>
 #include <archive_entry.h>
 #include <ctype.h>
 #include <dirent.h>
+#include <err.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <openssl/evp.h>
@@ -25,6 +28,7 @@
 #define PACKAGE_LIMIT 128
 #define UPDATE_STATE "system_upgrade_state"
 #define EMPTY_DIR "/var/empty"
+#define BECTL "/sbin/bectl"
 
 struct system_item {
 	/*@only@*/ mportPackageMeta *pkg;
@@ -622,23 +626,41 @@ apply_item(/*@notnull@*/ mportInstance *mport, /*@notnull@*/ struct system_item 
 }
 
 static int
-run_finalizer(/*@notnull@*/ char *const argv[])
+start_command(/*@notnull@*/ char *const argv[],
+    /*@null@*/ const posix_spawn_file_actions_t *actions, /*@out@*/ pid_t *pid)
 {
 	char *const environment[] = { "PATH=/sbin:/bin:/usr/sbin:/usr/bin", "LC_ALL=C", NULL };
-	pid_t pid;
-	int status, error;
+	int error;
 
-	error = posix_spawn(&pid, argv[0], NULL, NULL, argv, environment);
+	error = posix_spawn(pid, argv[0], actions, NULL, argv, environment);
 	if (error != 0)
 		RETURN_ERRORX(MPORT_ERR_FATAL, "Cannot run %s: %s", argv[0], strerror(error));
+	return MPORT_OK;
+}
+
+static int
+wait_command(pid_t pid, /*@notnull@*/ const char *description)
+{
+	int status;
+
 	while (waitpid(pid, &status, 0) == -1) {
 		if (errno != EINTR)
-			RETURN_ERRORX(
-			    MPORT_ERR_FATAL, "Cannot wait for %s: %s", argv[0], strerror(errno));
+			RETURN_ERRORX(MPORT_ERR_FATAL, "Cannot wait for %s: %s", description,
+			    strerror(errno));
 	}
 	if (!WIFEXITED(status) || WEXITSTATUS(status) != 0)
-		RETURN_ERRORX(MPORT_ERR_FATAL, "System finalization failed in %s", argv[0]);
+		RETURN_ERRORX(MPORT_ERR_FATAL, "%s failed", description);
 	return MPORT_OK;
+}
+
+static int
+run_command(/*@notnull@*/ char *const argv[])
+{
+	pid_t pid;
+
+	if (start_command(argv, NULL, &pid) != MPORT_OK)
+		RETURN_CURRENT_ERROR;
+	return wait_command(pid, argv[0]);
 }
 
 /* On success a declared /var/empty is empty, root-owned, and system immutable. */
@@ -716,7 +738,7 @@ finalize_system(/*@notnull@*/ mportInstance *mport)
 	if (count != 0) {
 		char *const args[] = { "/usr/sbin/pwd_mkdb", "-p", "-d", "/etc",
 			"/etc/master.passwd", NULL };
-		if (run_finalizer(args) != MPORT_OK)
+		if (run_command(args) != MPORT_OK)
 			RETURN_CURRENT_ERROR;
 		const struct passwd *root = getpwnam("root");
 		const struct group *wheel = getgrnam("wheel");
@@ -730,7 +752,7 @@ finalize_system(/*@notnull@*/ mportInstance *mport)
 	if (count != 0) {
 		char *const args[] = { "/usr/sbin/services_mkdb", "-q", "-o", "/var/db/services.db",
 			"/etc/services", NULL };
-		if (run_finalizer(args) != MPORT_OK)
+		if (run_command(args) != MPORT_OK)
 			RETURN_CURRENT_ERROR;
 	}
 	if (mport_db_count(mport->db, &count,
@@ -739,7 +761,7 @@ finalize_system(/*@notnull@*/ mportInstance *mport)
 		RETURN_CURRENT_ERROR;
 	if (count != 0) {
 		char *const args[] = { "/usr/sbin/kldxref", "/boot/kernel", NULL };
-		if (run_finalizer(args) != MPORT_OK)
+		if (run_command(args) != MPORT_OK)
 			RETURN_CURRENT_ERROR;
 	}
 	if (protect_empty_directory(mport) != MPORT_OK)
@@ -747,22 +769,26 @@ finalize_system(/*@notnull@*/ mportInstance *mport)
 	return mport_setting_set(mport, UPDATE_STATE, "ready");
 }
 
-int
-mport_system_upgrade(/*@notnull@*/ mportInstance *mport, /*@notnull@*/ const char *catalog,
-    /*@notnull@*/ const char *signature, /*@notnull@*/ const char *key, bool dry_run,
-    bool bootstrap)
+static void
+free_system_items(/*@notnull@*/ struct system_item items[], size_t n)
 {
-	/*@only@*/ char *contents = NULL, *parent = NULL, *state = NULL, *cursor, *line;
-	struct system_item items[PACKAGE_LIMIT] = { 0 };
+	for (size_t i = 0; i < n; i++) {
+		close(items[i].fd);
+		mport_pkgmeta_free(items[i].pkg);
+	}
+}
+
+static int
+prepare_system_catalog(/*@notnull@*/ const char *catalog, /*@notnull@*/ const char *signature,
+    /*@notnull@*/ const char *key, /*@notnull@*/ struct system_item items[],
+    /*@out@*/ size_t *n)
+{
+	/*@only@*/ char *contents = NULL, *parent = NULL, *cursor, *line;
 	struct utsname host;
 	char expected[sizeof(host.release) + 64];
-	struct stat root, dbdir;
-	size_t n = 0;
-	int repo = -1, lock = -1, installed, result = MPORT_ERR_FATAL;
-	bool context = mport->systemTransaction;
+	int repo = -1, result = MPORT_ERR_FATAL;
 
-	if (*mport->root != '\0')
-		RETURN_ERROR(MPORT_ERR_FATAL, "The system updater must run inside the target root");
+	*n = 0;
 	if (uname(&host) == -1)
 		RETURN_ERROR(MPORT_ERR_FATAL, strerror(errno));
 	int printed = snprintf(
@@ -785,6 +811,46 @@ mport_system_upgrade(/*@notnull@*/ mportInstance *mport, /*@notnull@*/ const cha
 		    MPORT_ERR_FATAL, "Cannot open system bundle directory: %s", strerror(errno));
 		goto done;
 	}
+	while ((line = strsep(&cursor, "\n")) != NULL && *line != '\0') {
+		char *name = strchr(line, ' ');
+		if (*n == PACKAGE_LIMIT || name == NULL || name - line != 64 ||
+		    strspn(line, "0123456789abcdef") != 64 || !valid_name(name + 1) ||
+		    strrchr(name + 1, '.') == NULL ||
+		    strcmp(strrchr(name + 1, '.'), ".mport") != 0) {
+			SET_ERROR(MPORT_ERR_FATAL, "Invalid bundle entry in system catalog");
+			goto done;
+		}
+		*name++ = '\0';
+		if (stage_bundle(repo, name, line, &items[*n].fd) != MPORT_OK)
+			goto done;
+		++*n;
+	}
+	if (*n == 0 || cursor != NULL) {
+		SET_ERROR(MPORT_ERR_FATAL, "Empty or malformed system catalog");
+		goto done;
+	}
+	result = MPORT_OK;
+
+done:
+	if (repo != -1)
+		close(repo);
+	free(parent);
+	free(contents);
+	return result;
+}
+
+static int
+apply_system_catalog(/*@notnull@*/ mportInstance *mport,
+    /*@notnull@*/ struct system_item items[], size_t n, bool dry_run, bool bootstrap)
+{
+	/*@only@*/ char *state = NULL;
+	struct utsname host;
+	struct stat root, dbdir;
+	int lock, installed, result = MPORT_ERR_FATAL;
+	bool context = mport->systemTransaction;
+
+	if (uname(&host) == -1)
+		RETURN_ERROR(MPORT_ERR_FATAL, strerror(errno));
 	lock = open(MPORT_INST_DIR, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
 	if (lock == -1 || flock(lock, LOCK_EX | LOCK_NB) == -1 ||
 	    fstat(mport->rootfd, &root) == -1 || fstat(lock, &dbdir) == -1 ||
@@ -835,25 +901,9 @@ mport_system_upgrade(/*@notnull@*/ mportInstance *mport, /*@notnull@*/ const cha
 		MPORT_OK)
 		goto done;
 	mport->systemTransaction = true;
-	while ((line = strsep(&cursor, "\n")) != NULL && *line != '\0') {
-		char *name = strchr(line, ' ');
-		if (n == PACKAGE_LIMIT || name == NULL || name - line != 64 ||
-		    strspn(line, "0123456789abcdef") != 64 || !valid_name(name + 1) ||
-		    strrchr(name + 1, '.') == NULL ||
-		    strcmp(strrchr(name + 1, '.'), ".mport") != 0) {
-			SET_ERROR(MPORT_ERR_FATAL, "Invalid bundle entry in system catalog");
+	for (size_t i = 0; i < n; i++) {
+		if (inspect_bundle(mport, &items[i], host.release, dry_run) != MPORT_OK)
 			goto done;
-		}
-		*name++ = '\0';
-		if (stage_bundle(repo, name, line, &items[n].fd) != MPORT_OK)
-			goto done;
-		n++;
-		if (inspect_bundle(mport, &items[n - 1], host.release, dry_run) != MPORT_OK)
-			goto done;
-	}
-	if (n == 0 || cursor != NULL) {
-		SET_ERROR(MPORT_ERR_FATAL, "Empty or malformed system catalog");
-		goto done;
 	}
 	if (check_plan(mport) != MPORT_OK)
 		goto done;
@@ -874,16 +924,348 @@ mport_system_upgrade(/*@notnull@*/ mportInstance *mport, /*@notnull@*/ const cha
 
 done:
 	mport->systemTransaction = context;
-	for (size_t i = 0; i < n; i++) {
-		close(items[i].fd);
-		mport_pkgmeta_free(items[i].pkg);
-	}
 	if (lock != -1)
 		close(lock);
-	if (repo != -1)
-		close(repo);
 	free(state);
-	free(parent);
-	free(contents);
+	return result;
+}
+
+int
+mport_system_upgrade(/*@notnull@*/ mportInstance *mport, /*@notnull@*/ const char *catalog,
+    /*@notnull@*/ const char *signature, /*@notnull@*/ const char *key, bool dry_run,
+    bool bootstrap)
+{
+	struct system_item items[PACKAGE_LIMIT] = { 0 };
+	size_t n;
+	int result;
+
+	if (*mport->root != '\0')
+		RETURN_ERROR(MPORT_ERR_FATAL, "The system updater must run inside the target root");
+	result = prepare_system_catalog(catalog, signature, key, items, &n);
+	if (result == MPORT_OK)
+		result = apply_system_catalog(mport, items, n, dry_run, bootstrap);
+	free_system_items(items, n);
+	return result;
+}
+
+/* Compare the registry and its persistent journals without opening SQLite in the live root. */
+struct registry_snapshot {
+	struct stat files[3];
+	bool present[3];
+};
+
+static int
+snapshot_registry(int fd, /*@out@*/ struct registry_snapshot *snapshot)
+{
+	const char *const names[] = { "master.db", "master.db-wal", "master.db-journal" };
+	struct stat locked, current;
+
+	if (fstat(fd, &locked) == -1 || lstat(MPORT_INST_DIR, &current) == -1 ||
+	    locked.st_dev != current.st_dev || locked.st_ino != current.st_ino)
+		RETURN_ERROR(MPORT_ERR_FATAL, "The live package registry directory changed");
+	for (size_t i = 0; i < nitems(names); i++) {
+		struct stat *st = &snapshot->files[i];
+
+		snapshot->present[i] = fstatat(fd, names[i], st, AT_SYMLINK_NOFOLLOW) == 0;
+		if (!snapshot->present[i] && i != 0 && errno == ENOENT)
+			continue;
+		if (!snapshot->present[i] || !S_ISREG(st->st_mode))
+			RETURN_ERRORX(
+			    MPORT_ERR_FATAL, "Cannot inspect live registry file %s", names[i]);
+	}
+	return MPORT_OK;
+}
+
+static bool
+same_registry(/*@notnull@*/ const struct registry_snapshot *before,
+    /*@notnull@*/ const struct registry_snapshot *after)
+{
+	for (size_t i = 0; i < nitems(before->files); i++) {
+		const struct stat *a = &before->files[i], *b = &after->files[i];
+
+		if (before->present[i] != after->present[i])
+			return false;
+		if (before->present[i] &&
+		    (a->st_dev != b->st_dev || a->st_ino != b->st_ino || a->st_size != b->st_size ||
+			a->st_mtim.tv_sec != b->st_mtim.tv_sec ||
+			a->st_mtim.tv_nsec != b->st_mtim.tv_nsec ||
+			a->st_ctim.tv_sec != b->st_ctim.tv_sec ||
+			a->st_ctim.tv_nsec != b->st_ctim.tv_nsec))
+			return false;
+	}
+	return true;
+}
+
+static int
+check_live_mounts(/*@notnull@*/ const struct statfs *root)
+{
+	struct statfs *mounts;
+	int count = getmntinfo(&mounts, MNT_NOWAIT);
+	bool found = false;
+
+	for (int i = 0; i < count; i++) {
+		const struct statfs *mount = &mounts[i];
+		if (strcmp(mount->f_mntonname, "/") == 0 &&
+		    strcmp(mount->f_mntfromname, root->f_mntfromname) == 0)
+			found = true;
+		else if (strcmp(mount->f_mntonname, "/dev") != 0 ||
+		    strcmp(mount->f_fstypename, "devfs") != 0)
+			RETURN_ERRORX(MPORT_ERR_FATAL,
+			    "Boot environment updates require a single ZFS root filesystem; found %s",
+			    mount->f_mntonname);
+	}
+	if (!found)
+		RETURN_ERROR(MPORT_ERR_FATAL, "Cannot confirm the live ZFS root mount");
+	return MPORT_OK;
+}
+
+static int
+check_boot_environments(
+    /*@notnull@*/ const char *current, /*@notnull@*/ const char *candidate, bool created)
+{
+	char *const args[] = { BECTL, "list", "-H", NULL };
+	posix_spawn_file_actions_t actions;
+	/*@only@*/ char *line = NULL;
+	size_t capacity = 0;
+	int pipes[2], error, result = MPORT_ERR_FATAL;
+	pid_t pid;
+	bool current_ok = false, candidate_found = false, candidate_ok = false, valid = true;
+	/*@only@*/ FILE *stream;
+
+	if (pipe2(pipes, O_CLOEXEC) == -1)
+		RETURN_ERRORX(
+		    MPORT_ERR_FATAL, "Cannot read boot environment list: %s", strerror(errno));
+	stream = fdopen(pipes[0], "r");
+	if (stream == NULL) {
+		error = errno;
+		close(pipes[0]);
+		close(pipes[1]);
+		RETURN_ERRORX(
+		    MPORT_ERR_FATAL, "Cannot read boot environment list: %s", strerror(error));
+	}
+	error = posix_spawn_file_actions_init(&actions);
+	if (error == 0) {
+		error = posix_spawn_file_actions_adddup2(&actions, pipes[1], STDOUT_FILENO);
+		if (error == 0)
+			result = start_command(args, &actions, &pid);
+		posix_spawn_file_actions_destroy(&actions);
+	}
+	close(pipes[1]);
+	if (error != 0 || result != MPORT_OK) {
+		(void)fclose(stream);
+		if (error != 0)
+			RETURN_ERRORX(MPORT_ERR_FATAL, "Cannot read boot environment list: %s",
+			    strerror(error));
+		RETURN_CURRENT_ERROR;
+	}
+	while (getline(&line, &capacity, stream) != -1) {
+		char *fields = line;
+		const char *name = strsep(&fields, "\t");
+		const char *active = strsep(&fields, "\t");
+		const char *mount = strsep(&fields, "\t");
+
+		if (fields == NULL || active == NULL || mount == NULL ||
+		    strchr(active, 'T') != NULL)
+			valid = false;
+		else if (strcmp(name, current) == 0)
+			current_ok = strcmp(active, "NR") == 0 && strcmp(mount, "/") == 0;
+		else if (strcmp(name, candidate) == 0) {
+			candidate_found = true;
+			candidate_ok = strcmp(active, "-") == 0 && strcmp(mount, "-") == 0;
+		}
+	}
+	valid = valid && feof(stream) && !ferror(stream);
+	free(line);
+	(void)fclose(stream);
+	if (wait_command(pid, "bectl list") != MPORT_OK)
+		RETURN_CURRENT_ERROR;
+	if (!valid || !current_ok)
+		RETURN_ERROR(MPORT_ERR_FATAL,
+		    "Boot environment updates require the live environment to be the default with no pending trial");
+	if (!created && candidate_found)
+		RETURN_ERRORX(MPORT_ERR_FATAL, "Boot environment %s already exists", candidate);
+	if (created && !candidate_ok)
+		RETURN_ERRORX(MPORT_ERR_FATAL, "Boot environment %s must be inactive and unmounted",
+		    candidate);
+	return MPORT_OK;
+}
+
+static int
+check_candidate_mount(int fd, /*@notnull@*/ const char *path, /*@notnull@*/ const char *dataset)
+{
+	struct statfs *mounts, candidate;
+	size_t len = strlen(path);
+
+	if (fstatfs(fd, &candidate) == -1 || strcmp(candidate.f_fstypename, "zfs") != 0 ||
+	    strcmp(candidate.f_mntfromname, dataset) != 0 ||
+	    strcmp(candidate.f_mntonname, path) != 0)
+		RETURN_ERROR(
+		    MPORT_ERR_FATAL, "The mounted candidate is not the expected ZFS filesystem");
+	int count = getmntinfo(&mounts, MNT_NOWAIT);
+	if (count == 0)
+		RETURN_ERROR(MPORT_ERR_FATAL, "Cannot inspect candidate mount layout");
+	for (int i = 0; i < count; i++) {
+		const char *mount = mounts[i].f_mntonname;
+		if (strncmp(mount, path, len) == 0 && mount[len] == '/')
+			RETURN_ERRORX(MPORT_ERR_FATAL,
+			    "Unexpected filesystem mounted inside candidate: %s", mount);
+	}
+	return MPORT_OK;
+}
+
+static int
+apply_boot_environment(int fd, int live_registry, /*@notnull@*/ struct system_item items[],
+    size_t n, mportVerbosity verbosity)
+{
+	pid_t pid;
+
+	(void)fflush(NULL);
+	pid = fork();
+	if (pid == -1)
+		RETURN_ERRORX(
+		    MPORT_ERR_FATAL, "Cannot start candidate update: %s", strerror(errno));
+	if (pid != 0)
+		return wait_command(pid, "Candidate system update");
+
+	close(live_registry);
+	if (fchdir(fd) == -1 || chroot(".") == -1 || chdir("/") == -1) {
+		warn("Cannot enter candidate root");
+		_exit(EXIT_FAILURE);
+	}
+	close(fd);
+	/*@only@*/ mportInstance *mport = mport_instance_new();
+	if (mport == NULL) {
+		warnx("Out of memory");
+		_exit(EXIT_FAILURE);
+	}
+	int result = mport_instance_init(mport, NULL, NULL, true, verbosity);
+	if (result == MPORT_OK)
+		result = mport_require_writable(mport);
+	if (result == MPORT_OK)
+		result = apply_system_catalog(mport, items, n, false, false);
+	if (result != MPORT_OK)
+		warnx("%s", mport_err_string());
+	int close_result = mport_instance_free(mport);
+	if (result == MPORT_OK && close_result != MPORT_OK)
+		warnx("%s", mport_err_string());
+	(void)fflush(NULL);
+	_exit(result == MPORT_OK && close_result == MPORT_OK ? EXIT_SUCCESS : EXIT_FAILURE);
+}
+
+int
+mport_system_upgrade_bootenv(/*@notnull@*/ char *name, /*@notnull@*/ const char *catalog,
+    /*@notnull@*/ const char *signature, /*@notnull@*/ const char *key, mportVerbosity verbosity)
+{
+	struct system_item items[PACKAGE_LIMIT] = { 0 };
+	struct registry_snapshot before, after;
+	struct statfs root, registry;
+	char scratch[] = "/var/run/mport-be.XXXXXXXX";
+	char mountpoint[sizeof(scratch) + sizeof("/root")];
+	char dataset[sizeof(root.f_mntfromname)];
+	char *const create[] = { BECTL, "create", name, NULL };
+	char *const mount[] = { BECTL, "mount", name, mountpoint, NULL };
+	char *const unmount[] = { BECTL, "unmount", name, NULL };
+	char *const activate[] = { BECTL, "activate", "-t", name, NULL };
+	int jailed, printed, lock, fd = -1, result = MPORT_ERR_FATAL;
+	size_t len = sizeof(jailed), n = 0;
+	bool temporary_dir = false, mount_dir = false, created = false, mounted = false;
+
+	if (geteuid() != 0 || sysctlbyname("security.jail.jailed", &jailed, &len, NULL, 0) == -1 ||
+	    jailed)
+		RETURN_ERROR(
+		    MPORT_ERR_FATAL, "Boot environment updates require root on the ZFS host");
+	if (!valid_name(name) || name[0] == '-')
+		RETURN_ERROR(MPORT_ERR_FATAL, "Invalid boot environment name");
+	if (statfs("/", &root) == -1 || strcmp(root.f_fstypename, "zfs") != 0)
+		RETURN_ERROR(MPORT_ERR_FATAL, "Boot environment updates require a ZFS root");
+	const char *current = strrchr(root.f_mntfromname, '/');
+	if (current == NULL || current[1] == '\0' || strcmp(current + 1, name) == 0)
+		RETURN_ERROR(
+		    MPORT_ERR_FATAL, "Choose a new name for the candidate boot environment");
+	printed = snprintf(dataset, sizeof(dataset), "%.*s/%s", (int)(current - root.f_mntfromname),
+	    root.f_mntfromname, name);
+	if (printed < 0 || (size_t)printed >= sizeof(dataset))
+		RETURN_ERROR(MPORT_ERR_FATAL, "Boot environment name is too long");
+	++current;
+	if (check_live_mounts(&root) != MPORT_OK)
+		RETURN_CURRENT_ERROR;
+	lock = open(MPORT_INST_DIR, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+	if (lock == -1 || flock(lock, LOCK_EX | LOCK_NB) == -1 || fstatfs(lock, &registry) == -1 ||
+	    strcmp(registry.f_mntonname, "/") != 0) {
+		SET_ERROR(MPORT_ERR_FATAL, "Cannot lock the live package registry on the ZFS root");
+		goto done;
+	}
+	if (check_boot_environments(current, name, false) != MPORT_OK ||
+	    prepare_system_catalog(catalog, signature, key, items, &n) != MPORT_OK ||
+	    snapshot_registry(lock, &before) != MPORT_OK)
+		goto done;
+	if (run_command(create) != MPORT_OK)
+		goto done;
+	created = true;
+	if (mkdtemp(scratch) == NULL) {
+		SET_ERRORX(
+		    MPORT_ERR_FATAL, "Cannot create private mount directory: %s", strerror(errno));
+		goto done;
+	}
+	temporary_dir = true;
+	(void)snprintf(mountpoint, sizeof(mountpoint), "%s/root", scratch);
+	if (mkdir(mountpoint, 0700) == -1) {
+		SET_ERRORX(
+		    MPORT_ERR_FATAL, "Cannot create candidate mountpoint: %s", strerror(errno));
+		goto done;
+	}
+	mount_dir = true;
+	if (run_command(mount) != MPORT_OK)
+		goto done;
+	mounted = true;
+	fd = open(mountpoint, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+	if (fd == -1) {
+		SET_ERRORX(
+		    MPORT_ERR_FATAL, "Cannot open candidate mountpoint: %s", strerror(errno));
+		goto done;
+	}
+	if (check_candidate_mount(fd, mountpoint, dataset) != MPORT_OK ||
+	    apply_boot_environment(fd, lock, items, n, verbosity) != MPORT_OK)
+		goto done;
+	close(fd);
+	fd = -1;
+	mounted = false;
+	if (run_command(unmount) != MPORT_OK) {
+		SET_ERRORX(MPORT_ERR_FATAL, "Cannot unmount %s at %s", name, mountpoint);
+		goto done;
+	}
+	if (check_live_mounts(&root) != MPORT_OK ||
+	    check_boot_environments(current, name, true) != MPORT_OK ||
+	    snapshot_registry(lock, &after) != MPORT_OK)
+		goto done;
+	if (!same_registry(&before, &after)) {
+		SET_ERROR(MPORT_ERR_FATAL,
+		    "The live package registry changed during staging; create a fresh candidate");
+		goto done;
+	}
+	result = run_command(activate);
+	if (result == MPORT_OK)
+		printf("Boot environment %s is scheduled for one trial boot.\n", name);
+
+done:
+	if (fd != -1)
+		close(fd);
+	if (mounted) {
+		char message[MPORT_ERROR_MESSAGE_MAX];
+		strlcpy(message, mport_err_string(), sizeof(message));
+		if (run_command(unmount) != MPORT_OK) {
+			warnx("Cannot unmount %s at %s", name, mountpoint);
+			mport_set_err(MPORT_ERR_FATAL, message);
+		}
+	}
+	if (mount_dir)
+		(void)rmdir(mountpoint);
+	if (temporary_dir)
+		(void)rmdir(scratch);
+	if (created && result != MPORT_OK)
+		warnx("Retained candidate boot environment %s", name);
+	free_system_items(items, n);
+	if (lock != -1)
+		close(lock);
 	return result;
 }
