@@ -513,20 +513,22 @@ mport_index_mirror_list(mportInstance *mport, mportMirrorEntry ***entry_vec)
 
 DONE:
 	sqlite3_finalize(stmt);
-	return ret;
+	return ret == SQLITE_DONE ? MPORT_OK : ret;
 }
 
 MPORT_PUBLIC_API int
-mport_index_select_fastest_mirror(mportInstance *mport)
+mport_index_select_fastest_mirror(/*@in@*/ /*@null@*/ mportInstance *mport)
 {
-	mportMirrorEntry **mirrors = NULL;
+	/*@only@*/ mportMirrorEntry **mirrors = NULL;
 	char hostname[256];
 	long fastest = 1000;
-	const char *country = "us";
+	/*@observer@*/ const char *country = "us";
 	int ret;
 
-	if ((ret = mport_index_mirror_list(mport, &mirrors)) != MPORT_OK)
+	if ((ret = mport_index_mirror_list(mport, &mirrors)) != MPORT_OK) {
+		mport_index_mirror_entry_free_vec(mirrors);
 		return ret;
+	}
 
 	for (mportMirrorEntry **entry = mirrors; entry != NULL && *entry != NULL; entry++) {
 		const char *host = strstr((*entry)->url, "://");

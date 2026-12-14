@@ -908,6 +908,8 @@ main(int argc, char *argv[])
 			} else {
 				loadIndex(mport);
 				resultCode = mport_index_select_fastest_mirror(mport);
+				if (resultCode != MPORT_OK)
+					warnx("%s", mport_err_string());
 			}
 		}
 	} else if (!strcmp(cmd, "cpe")) {
