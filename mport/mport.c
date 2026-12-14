@@ -122,7 +122,6 @@ static int audit(/*@notnull@*/ mportInstance *, bool);
 
 static int audit_package(/*@notnull@*/ mportInstance *, /*@notnull@*/ const char *, bool);
 
-static int selectMirror(/*@notnull@*/ mportInstance *mport);
 
 static mportPackageMeta **lookup_package(
     /*@notnull@*/ mportInstance *mport, /*@null@*/ const char *packageName);
@@ -908,7 +907,9 @@ main(int argc, char *argv[])
 				resultCode = mport_err_code();
 			} else {
 				loadIndex(mport);
-				resultCode = selectMirror(mport);
+				resultCode = mport_index_select_fastest_mirror(mport);
+				if (resultCode != MPORT_OK)
+					warnx("%s", mport_err_string());
 			}
 		}
 	} else if (!strcmp(cmd, "cpe")) {
@@ -1392,62 +1393,6 @@ lookupIndex(/*@notnull@*/ mportInstance *mport, /*@notnull@*/ const char *packag
 	}
 
 	return (indexEntries);
-}
-
-static int
-selectMirror(/*@notnull@*/ mportInstance *mport)
-{
-	mportMirrorEntry **mirrorEntry = NULL;
-	mportMirrorEntry **mirrorEntry_orig = NULL;
-	char hostname[256];
-
-	mport_index_mirror_list(mport, &mirrorEntry);
-	mirrorEntry_orig = mirrorEntry;
-
-	long fastest = 1000;
-	const char *country = "us";
-
-	while (mirrorEntry != NULL && *mirrorEntry != NULL) {
-		const char *url = (*mirrorEntry)->url;
-		/* Extract the host from "scheme://host/path"; tolerate a
-		   missing scheme or path in remote-supplied mirror data. */
-		const char *host = strstr(url, "://");
-		host = (host != NULL) ? host + 3 : url;
-
-		strlcpy(hostname, host, sizeof(hostname));
-		char *end = strchr(hostname, '/');
-		if (end != NULL) {
-			*end = '\0';
-		}
-
-		if (hostname[0] == '\0') {
-			mirrorEntry++;
-			continue;
-		}
-
-		mport_call_msg_cb(mport, "Trying mirror %s %s", (*mirrorEntry)->country, hostname);
-		long rtt = ping(hostname);
-
-		if (rtt != -1 && rtt < fastest) {
-			fastest = rtt;
-			country = (*mirrorEntry)->country;
-		}
-
-		mirrorEntry++;
-	}
-
-	mport_call_msg_cb(mport, "Using mirror %s with rtt %ld ms\n", country, fastest);
-	int result = mport_setting_set(mport, MPORT_SETTING_MIRROR_REGION, country);
-
-	if (result != MPORT_OK) {
-		warnx("%s", mport_err_string());
-		mport_index_mirror_entry_free_vec(mirrorEntry_orig);
-		return mport_err_code();
-	}
-
-	mport_index_mirror_entry_free_vec(mirrorEntry_orig);
-
-	return MPORT_OK;
 }
 
 static int

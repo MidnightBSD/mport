@@ -513,6 +513,43 @@ mport_index_mirror_list(mportInstance *mport, mportMirrorEntry ***entry_vec)
 
 DONE:
 	sqlite3_finalize(stmt);
+	return ret == SQLITE_DONE ? MPORT_OK : ret;
+}
+
+MPORT_PUBLIC_API int
+mport_index_select_fastest_mirror(/*@in@*/ /*@null@*/ mportInstance *mport)
+{
+	/*@only@*/ mportMirrorEntry **mirrors = NULL;
+	char hostname[256];
+	long fastest = 1000;
+	/*@observer@*/ const char *country = "us";
+	int ret;
+
+	if ((ret = mport_index_mirror_list(mport, &mirrors)) != MPORT_OK) {
+		mport_index_mirror_entry_free_vec(mirrors);
+		return ret;
+	}
+
+	for (mportMirrorEntry **entry = mirrors; entry != NULL && *entry != NULL; entry++) {
+		const char *host = strstr((*entry)->url, "://");
+		host = host != NULL ? host + 3 : (*entry)->url;
+		strlcpy(hostname, host, sizeof(hostname));
+		char *path = strchr(hostname, '/');
+		if (path != NULL)
+			*path = '\0';
+		if (hostname[0] == '\0')
+			continue;
+		mport_call_msg_cb(mport, "Trying mirror %s %s", (*entry)->country, hostname);
+		long rtt = ping(hostname);
+		if (rtt != -1 && rtt < fastest) {
+			fastest = rtt;
+			country = (*entry)->country;
+		}
+	}
+
+	mport_call_msg_cb(mport, "Using mirror %s with rtt %ld ms\n", country, fastest);
+	ret = mport_setting_set(mport, MPORT_SETTING_MIRROR_REGION, country);
+	mport_index_mirror_entry_free_vec(mirrors);
 	return ret;
 }
 
