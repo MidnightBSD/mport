@@ -831,6 +831,15 @@ main(int argc, char *argv[])
 		if (resultCode != MPORT_OK) {
 			fprintf(stderr, "Unable to fetch index: %s\n", mport_err_string());
 		}
+	} else if (!strcmp(cmd, "catalog")) {
+		if (argc != 1) {
+			mport_instance_free(mport);
+			usage();
+		}
+		loadIndex(mport);
+		resultCode = mport_index_print_catalog(mport, stdout);
+		if (resultCode != MPORT_OK)
+			warnx("%s", mport_err_string());
 	} else if (!strcmp(cmd, "search")) {
 		loadIndex(mport);
 		searchQuery = calloc((size_t)argc, sizeof(char *));
@@ -1213,6 +1222,7 @@ usage(void)
 	    "      -d                            Check for missing dependencies and shared libraries\n"
 	    "    deleteall                   Remove all installed packages\n\n"
 	    "  Information:\n"
+	    "    catalog                     List available applications as TSV\n"
 	    "    search <query>              Search for packages\n"
 	    "    query [-aCgix] [-e expr] <format> [pattern ...]\n"
 	    "    info [-bBe] <package>       Display package information\n"

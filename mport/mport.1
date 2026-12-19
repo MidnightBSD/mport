@@ -171,6 +171,9 @@
 .Op Ar pattern ...
 .Pp
 .Nm
+.Cm catalog
+.Pp
+.Nm
 .Cm search
 .Ar query ...
 .Pp
@@ -646,6 +649,14 @@ The
 package-file mode is not supported by
 .Nm
 in this version.
+.It Cm catalog
+Print one tab-separated line per application version and category in the
+repository index, ordered by package name, version and category.
+The fields are package name, version, comment and category.
+Control characters in comments are replaced with spaces.
+An empty comment defaults to the package name.
+Packages without category information, including those in older indexes,
+use a single dash for the category.
 .It Cm search Ar query ...
 Search package names and descriptions.
 Glob patterns such as
