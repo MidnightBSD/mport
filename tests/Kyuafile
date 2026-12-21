@@ -16,6 +16,7 @@ atf_test_program{name="mport_instance_test", }
 atf_test_program{name="mport_install_test", }
 atf_test_program{name="mport_message_test", }
 atf_test_program{name="mport_shlib_test", }
+atf_test_program{name="mport_signature_test", }
 atf_test_program{name="mport_osrelease_test", }
 atf_test_program{name="mport_pkgmeta_test", }
 atf_test_program{name="mport_precheck_test", }

@@ -11,7 +11,7 @@ SRCS=	asset.c bundle_write.c bundle_read.c plist.c color.c create_primative.c db
    		stats.c update.c upgrade.c verify.c lock.c mkdir.c import_export.c \
    		annotation.c autoremove.c audit.c ping.c message.c service.c list.c \
 		query.c lua.c lua_scripts.c triggers.c age.c mtree.c shlib.c ports.c abi.c \
-		config.c config_merge.c system_upgrade.c
+		config.c config_merge.c system_upgrade.c signature.c
 INCS=	mport.h
 
 CFLAGS+=	-I${.CURDIR} -I ../external/tllist/ -I ../external/lua/src/ -I/usr/include/private/ucl -I/usr/include/ucl -I/usr/include/private/zstd

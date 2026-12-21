@@ -45,6 +45,7 @@ libexec/mport.init/mport.init
 libexec/mport.install/mport.install
 libexec/mport.list/mport.list
 libexec/mport.merge/mport.merge
+libexec/mport.sign/mport.sign
 libexec/mport.query/mport.query
 libexec/mport.update/mport.update
 libexec/mport.updepends/mport.updepends
@@ -65,6 +66,7 @@ tests/mport_instance_test
 tests/mport_install_test
 tests/mport_message_test
 tests/mport_shlib_test
+tests/mport_signature_test
 tests/mport_trigger_test
 tests/mport_osrelease_test
 tests/mport_pkgmeta_test

@@ -19,6 +19,7 @@ ATF_TESTS_C+=	mport_audit_test \
 		mport_install_test \
 		mport_message_test \
 		mport_shlib_test \
+		mport_signature_test \
 		mport_osrelease_test \
 		mport_pkgmeta_test \
 		mport_precheck_test \
@@ -97,6 +98,12 @@ LDFLAGS.mport_precheck_test+=	-L${.CURDIR}/../libmport \
 				-Wl,-rpath,${.CURDIR}/../libmport \
 				-Wl,-rpath,${LOCALBASE}/lib
 LDADD.mport_precheck_test+=	-lmport -latf-c
+
+LDFLAGS.mport_signature_test+=	-L${.CURDIR}/../libmport \
+				-L${LOCALBASE}/lib \
+				-Wl,-rpath,${.CURDIR}/../libmport \
+				-Wl,-rpath,${LOCALBASE}/lib
+LDADD.mport_signature_test+=	-lmport -latf-c
 
 LDFLAGS.mport_trigger_test+=	-L${.CURDIR}/../libmport \
 				-L${LOCALBASE}/lib \
