@@ -39,6 +39,12 @@ static const char *pkg_annotation;
 /* Extra plist lines that create_package_message() appends when set. */
 static const char *pkg_extra_plist;
 
+/*
+ * A file, relative to PKG_PREFIX, that create_package_message() stages and
+ * lists in the plist when set.  Its directory must be share/<name>.
+ */
+static const char *pkg_extra_file;
+
 /* The package type create_package_message() records; MPORT_TYPE_APP unless set. */
 static mportType pkg_type = MPORT_TYPE_APP;
 
@@ -256,8 +262,14 @@ create_package_message(mportInstance *mport, const char *name, const char *versi
 	(void)snprintf(buf, sizeof(buf), "%s/usr/local/share/%s/catalog.mk", stage, name);
 	write_file(buf, "catalog\n");
 
-	(void)snprintf(plist, sizeof(plist), "share/%s/catalog.mk\n@dir share/%s/emptydir\n%s",
-	    name, name, pkg_extra_plist == NULL ? "" : pkg_extra_plist);
+	if (pkg_extra_file != NULL) {
+		(void)snprintf(buf, sizeof(buf), "%s/usr/local/%s", stage, pkg_extra_file);
+		write_file(buf, "extra\n");
+	}
+
+	(void)snprintf(plist, sizeof(plist), "share/%s/catalog.mk\n@dir share/%s/emptydir\n%s%s%s",
+	    name, name, pkg_extra_file == NULL ? "" : pkg_extra_file,
+	    pkg_extra_file == NULL ? "" : "\n", pkg_extra_plist == NULL ? "" : pkg_extra_plist);
 	(void)snprintf(buf, sizeof(buf), "%s/plist-%s-%s", test_root, name, version);
 	write_file(buf, plist);
 
@@ -1978,21 +1990,37 @@ count_other_assets(mportInstance *mport)
 	return count;
 }
 
+/*
+ * Copy the test package's asset row for `rel`, of type `type`, to otherpkg.
+ * With `installed` false otherpkg has no packages row, as after a delete that
+ * left its assets behind.
+ */
 static void
-register_file_to_other_package(mportInstance *mport)
+register_asset_to_other_package(
+    mportInstance *mport, const char *rel, mportAssetListEntryType type, bool installed)
 {
-	ATF_REQUIRE_EQ(MPORT_OK,
-	    mport_db_do(mport->db,
-		"INSERT INTO packages (pkg, version, origin, prefix, lang, os_release) VALUES "
-		"('otherpkg', '1.0', 'misc/otherpkg', %Q, '', '1.0')",
-		PKG_PREFIX));
+	char pattern[PATH_MAX];
+
+	if (installed)
+		ATF_REQUIRE_EQ(MPORT_OK,
+		    mport_db_do(mport->db,
+			"INSERT INTO packages (pkg, version, origin, prefix, lang, os_release) "
+			"VALUES ('otherpkg', '1.0', 'misc/otherpkg', %Q, '', '1.0')",
+			PKG_PREFIX));
+	(void)snprintf(pattern, sizeof(pattern), "%%%s", rel);
 	ATF_REQUIRE_EQ(MPORT_OK,
 	    mport_db_do(mport->db,
 		"INSERT INTO assets (pkg, type, data, checksum, owner, grp, mode) "
 		"SELECT 'otherpkg', type, data, checksum, owner, grp, mode FROM assets "
 		"WHERE pkg=%Q AND type=%d AND data LIKE %Q",
-		PKG_NAME, ASSET_FILE, "%" PKG_FILE_REL));
+		PKG_NAME, type, pattern));
 	ATF_REQUIRE_EQ(1, count_other_assets(mport));
+}
+
+static void
+register_file_to_other_package(mportInstance *mport)
+{
+	register_asset_to_other_package(mport, PKG_FILE_REL, ASSET_FILE, true);
 }
 
 ATF_TC_WITH_CLEANUP(delete_keeps_file_owned_by_other_package);
@@ -2041,8 +2069,8 @@ ATF_TC_WITH_CLEANUP(forced_delete_removes_file_owned_by_other_package);
 ATF_TC_HEAD(forced_delete_removes_file_owned_by_other_package, tc)
 {
 	atf_tc_set_md_var(tc, "require.user", "root");
-	atf_tc_set_md_var(tc, "descr",
-	    "with the force flag a delete removes every file it lists, shared or not");
+	atf_tc_set_md_var(
+	    tc, "descr", "with the force flag a delete removes every file it lists, shared or not");
 }
 ATF_TC_BODY(forced_delete_removes_file_owned_by_other_package, tc)
 {
@@ -2075,6 +2103,159 @@ ATF_TC_CLEANUP(forced_delete_removes_file_owned_by_other_package, tc)
 {
 	(void)tc;
 
+	cleanup_test_root();
+}
+
+/*
+ * Asset rows of a package that is no longer installed are leftovers; they must
+ * not keep the deleted package's file on disk.
+ */
+ATF_TC_WITH_CLEANUP(delete_removes_file_listed_by_uninstalled_package);
+ATF_TC_HEAD(delete_removes_file_listed_by_uninstalled_package, tc)
+{
+	atf_tc_set_md_var(tc, "require.user", "root");
+	atf_tc_set_md_var(
+	    tc, "descr", "a delete removes a file whose other owner has no packages row");
+}
+ATF_TC_BODY(delete_removes_file_listed_by_uninstalled_package, tc)
+{
+	mportInstance *mport;
+	mportPackageMeta **installed = NULL;
+	const char *pkgfile;
+
+	(void)tc;
+
+	mport = create_test_instance();
+	pkgfile = create_test_package(mport);
+
+	ATF_REQUIRE_MSG(mport_install_primative(mport, pkgfile, NULL, MPORT_EXPLICIT) == MPORT_OK,
+	    "%s", mport_err_string());
+	register_asset_to_other_package(mport, PKG_FILE_REL, ASSET_FILE, false);
+
+	ATF_REQUIRE_EQ(
+	    MPORT_OK, mport_pkgmeta_search_master(mport, &installed, "pkg=%Q", PKG_NAME));
+	ATF_REQUIRE(installed != NULL && installed[0] != NULL);
+	ATF_REQUIRE_MSG(
+	    mport_delete_primative(mport, installed[0], 1) == MPORT_OK, "%s", mport_err_string());
+
+	ATF_REQUIRE(access(test_path(PKG_FILE_ABS), F_OK) != 0);
+
+	mport_pkgmeta_vec_free(installed);
+	mport_instance_free(mport);
+}
+ATF_TC_CLEANUP(delete_removes_file_listed_by_uninstalled_package, tc)
+{
+	(void)tc;
+
+	cleanup_test_root();
+}
+
+/*
+ * The check covers every asset type the delete unlinks, not only plain files:
+ * a sample another package also lists stays.  A verbose delete says why.
+ */
+ATF_TC_WITH_CLEANUP(delete_keeps_sample_owned_by_other_package);
+ATF_TC_HEAD(delete_keeps_sample_owned_by_other_package, tc)
+{
+	atf_tc_set_md_var(tc, "require.user", "root");
+	atf_tc_set_md_var(
+	    tc, "descr", "a delete leaves a sample that another installed package also owns");
+}
+ATF_TC_BODY(delete_keeps_sample_owned_by_other_package, tc)
+{
+	mportInstance *mport;
+	mportPackageMeta **installed = NULL;
+	const char *pkgfile;
+
+	(void)tc;
+
+	mport = create_test_instance();
+	pkgfile = create_test_package(mport);
+
+	ATF_REQUIRE_MSG(mport_install_primative(mport, pkgfile, NULL, MPORT_EXPLICIT) == MPORT_OK,
+	    "%s", mport_err_string());
+	ATF_REQUIRE_EQ(MPORT_OK,
+	    mport_db_do(mport->db, "UPDATE assets SET type=%d WHERE pkg=%Q AND data LIKE %Q",
+		ASSET_SAMPLE, PKG_NAME, "%" PKG_FILE_REL));
+	register_asset_to_other_package(mport, PKG_FILE_REL, ASSET_SAMPLE, true);
+
+	ATF_REQUIRE_EQ(
+	    MPORT_OK, mport_pkgmeta_search_master(mport, &installed, "pkg=%Q", PKG_NAME));
+	ATF_REQUIRE(installed != NULL && installed[0] != NULL);
+	mport->verbosity = MPORT_VVERBOSE;
+	mport->msg_cb = capture_message;
+	shown_messages[0] = '\0';
+	ATF_REQUIRE_MSG(
+	    mport_delete_primative(mport, installed[0], 1) == MPORT_OK, "%s", mport_err_string());
+
+	ATF_REQUIRE_EQ(0, access(test_path(PKG_FILE_ABS), F_OK));
+	ATF_REQUIRE_EQ(1, count_other_assets(mport));
+	ATF_REQUIRE_MSG(strstr(shown_messages, "another installed package owns it") != NULL, "%s",
+	    shown_messages);
+
+	mport_pkgmeta_vec_free(installed);
+	mport_instance_free(mport);
+}
+ATF_TC_CLEANUP(delete_keeps_sample_owned_by_other_package, tc)
+{
+	(void)tc;
+
+	cleanup_test_root();
+}
+
+/*
+ * The case the check exists for: a file moves from one package to another
+ * between versions, the new owner is installed first, then the old owner is
+ * updated to a version that no longer lists the file.
+ */
+#define MOVED_FILE_REL "share/" PKG_NAME "/moved.txt"
+
+ATF_TC_WITH_CLEANUP(update_keeps_file_moved_to_other_package);
+ATF_TC_HEAD(update_keeps_file_moved_to_other_package, tc)
+{
+	atf_tc_set_md_var(tc, "require.user", "root");
+	atf_tc_set_md_var(tc, "descr",
+	    "an update that drops a file another installed package now owns leaves the file");
+}
+ATF_TC_BODY(update_keeps_file_moved_to_other_package, tc)
+{
+	mportInstance *mport;
+	const char *oldfile;
+	const char *newfile;
+	int count = -1;
+
+	(void)tc;
+
+	mport = create_test_instance();
+	pkg_extra_file = MOVED_FILE_REL;
+	oldfile = create_package_version(mport, PKG_NAME, "1.0", NULL);
+	pkg_extra_file = NULL;
+	newfile = create_package_version(mport, PKG_NAME, "2.0", NULL);
+
+	ATF_REQUIRE_MSG(mport_install_primative(mport, oldfile, NULL, MPORT_EXPLICIT) == MPORT_OK,
+	    "%s", mport_err_string());
+	ATF_REQUIRE_EQ(0, access(test_path(PKG_PREFIX "/" MOVED_FILE_REL), F_OK));
+	register_asset_to_other_package(mport, MOVED_FILE_REL, ASSET_FILE, true);
+
+	ATF_REQUIRE_MSG(
+	    mport_update_primative(mport, newfile) == MPORT_OK, "%s", mport_err_string());
+	ATF_REQUIRE_STREQ("2.0", installed_version(mport, PKG_NAME));
+
+	ATF_REQUIRE_EQ(0, access(test_path(PKG_PREFIX "/" MOVED_FILE_REL), F_OK));
+	ATF_REQUIRE_EQ(MPORT_OK,
+	    mport_db_count(mport->db, &count,
+		"SELECT COUNT(*) FROM assets WHERE pkg=%Q AND data LIKE %Q", PKG_NAME,
+		"%" MOVED_FILE_REL));
+	ATF_REQUIRE_EQ(0, count);
+	ATF_REQUIRE_EQ(1, count_other_assets(mport));
+
+	mport_instance_free(mport);
+}
+ATF_TC_CLEANUP(update_keeps_file_moved_to_other_package, tc)
+{
+	(void)tc;
+
+	pkg_extra_file = NULL;
 	cleanup_test_root();
 }
 
@@ -2764,6 +2945,9 @@ ATF_TP_ADD_TCS(tp)
 	ATF_TP_ADD_TC(tp, failed_delete_rolls_back);
 	ATF_TP_ADD_TC(tp, delete_keeps_file_owned_by_other_package);
 	ATF_TP_ADD_TC(tp, forced_delete_removes_file_owned_by_other_package);
+	ATF_TP_ADD_TC(tp, delete_removes_file_listed_by_uninstalled_package);
+	ATF_TP_ADD_TC(tp, delete_keeps_sample_owned_by_other_package);
+	ATF_TP_ADD_TC(tp, update_keeps_file_moved_to_other_package);
 	ATF_TP_ADD_TC(tp, failed_schema_upgrade_rolls_back);
 	ATF_TP_ADD_TC(tp, failed_update_returns_error);
 	ATF_TP_ADD_TC(tp, update_upgrades_installed_package);

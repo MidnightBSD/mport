@@ -347,8 +347,12 @@ mport_delete_primative(mportInstance *mport, mportPackageMeta *pack, int force)
 			(mport->progress_step_cb)(++current, total, file);
 
 			/* another installed package owns this file now; leave it */
-			if (in_shared_set(&shared_files, data))
+			if (in_shared_set(&shared_files, data)) {
+				if (mport->verbosity == MPORT_VVERBOSE)
+					mport_call_msg_cb(mport,
+					    "Keeping %s: another installed package owns it", file);
 				break; /* next asset */
+			}
 
 			dup_idx = find_dup_file(&dup_files, data);
 
@@ -626,6 +630,10 @@ cmp_dir_path(const void *a, const void *b)
  *
  * The result is bounded by pack's own directory count, not by the size of the
  * assets table, so it stays small even on a large install.
+ *
+ * Unlike build_shared_file_set(), rows of a package that is not in the
+ * packages table count here.  The cost of a stale row is a directory left
+ * behind, not a file.
  */
 static int
 build_shared_dir_set(mportInstance *mport, mportPackageMeta *pack, struct shared_dir_set *set)
@@ -649,8 +657,9 @@ build_shared_dir_set(mportInstance *mport, mportPackageMeta *pack, struct shared
 /*
  * Collect the files owned by pack that another installed package also owns,
  * such as a file that moved from pack to a package installed or updated before
- * it.  Rows of a package that is not in the packages table do not count: they
- * are leftovers and must not keep a file on disk forever.
+ * it.  Every asset type the delete loop unlinks is checked, so a moved shell or
+ * sample is kept too.  Rows of a package that is not in the packages table do
+ * not count: they are leftovers and must not keep a file on disk forever.
  *
  * With the force flag set the delete removes every file pack lists, as it
  * always did, so the set is left empty.
@@ -667,11 +676,14 @@ build_shared_file_set(mportInstance *mport, mportPackageMeta *pack, struct share
 		return (MPORT_OK);
 
 	if (mport_db_prepare(mport->db, &stmt,
-		"SELECT DISTINCT data FROM assets WHERE pkg!=%Q AND type IN (%d, %d, %d) "
+		"SELECT DISTINCT data FROM assets WHERE pkg!=%Q AND type IN (%d, %d, %d, %d, %d, %d) "
 		"AND pkg IN (SELECT pkg FROM packages) "
-		"AND data IN (SELECT data FROM assets WHERE pkg=%Q AND type IN (%d, %d, %d))",
-		pack->name, ASSET_FILE, ASSET_FILE_OWNER_MODE, ASSET_INFO, pack->name, ASSET_FILE,
-		ASSET_FILE_OWNER_MODE, ASSET_INFO) != MPORT_OK)
+		"AND data IN (SELECT data FROM assets WHERE pkg=%Q "
+		"AND type IN (%d, %d, %d, %d, %d, %d))",
+		pack->name, ASSET_FILE, ASSET_FILE_OWNER_MODE, ASSET_INFO, ASSET_SHELL,
+		ASSET_SAMPLE, ASSET_SAMPLE_OWNER_MODE, pack->name, ASSET_FILE,
+		ASSET_FILE_OWNER_MODE, ASSET_INFO, ASSET_SHELL, ASSET_SAMPLE,
+		ASSET_SAMPLE_OWNER_MODE) != MPORT_OK)
 		RETURN_CURRENT_ERROR;
 
 	return (collect_shared_path_set(mport, stmt, set));
@@ -751,8 +763,7 @@ in_shared_set(const struct shared_dir_set *set, const char *path)
 	if (path == NULL || set->count == 0)
 		return false;
 
-	return (bsearch(&path, set->paths, set->count, sizeof(*set->paths), cmp_dir_path) !=
-	    NULL);
+	return (bsearch(&path, set->paths, set->count, sizeof(*set->paths), cmp_dir_path) != NULL);
 }
 
 static void
