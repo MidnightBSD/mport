@@ -945,6 +945,27 @@ automatic updates are skipped unless the index is missing.
 This is the persistent equivalent of the global
 .Fl U
 flag.
+.It Cm index_signature_required
+When the index is downloaded,
+.Nm
+also fetches its detached Ed25519 signature,
+.Pa index.db.zst.sig ,
+and checks it against the public keys in
+.Pa /usr/share/keys/mport/trusted ,
+refusing any key also found in
+.Pa /usr/share/keys/mport/revoked .
+A signature that does not verify always rejects the index and the next
+mirror is tried.
+If set to
+.Dq yes
+or
+.Dq true ,
+an index with no signature, or a system with no trusted keys, is rejected
+as well.
+Unset or
+.Dq no ,
+the default, an unsigned index is accepted, with a warning when trusted
+keys are installed.
 .It Cm handle_rc_scripts
 If set to
 .Dq yes

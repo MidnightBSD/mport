@@ -842,6 +842,75 @@ setup_fake_tree()
 	printf "share/testpkg/file.txt\n" >plist
 }
 
+atf_test_case sign_round_trip
+sign_round_trip_head()
+{
+	atf_set "descr" "mport.sign makes a key pair, signs a file and checks the signature"
+}
+sign_round_trip_body()
+{
+	atf_check -s exit:0 -o empty -e empty \
+		"${MPORT_SIGN}" -G -p index.pub -s index.sec -c "test index key"
+	atf_check -s exit:0 -o match:"^-rw-------" -e empty ls -l index.sec
+	atf_check -s exit:0 -o match:"^untrusted comment: test index key public key" \
+		-e empty head -1 index.pub
+
+	printf "index contents\n" >index.db.zst
+	atf_check -s exit:0 -o empty -e empty \
+		"${MPORT_SIGN}" -S -s index.sec -m index.db.zst
+	atf_check -s exit:0 -o match:"^RW" -e empty sed -n 2p index.db.zst.sig
+	atf_check -s exit:0 -o inline:"Signature Verified\n" -e empty \
+		"${MPORT_SIGN}" -V -p index.pub -m index.db.zst
+
+	# an explicit signature path
+	atf_check -s exit:0 -o empty -e empty \
+		"${MPORT_SIGN}" -S -s index.sec -m index.db.zst -x other.sig
+	atf_check -s exit:0 -o inline:"Signature Verified\n" -e empty \
+		"${MPORT_SIGN}" -V -p index.pub -m index.db.zst -x other.sig
+}
+
+atf_test_case sign_rejects_changed_file
+sign_rejects_changed_file_head()
+{
+	atf_set "descr" "mport.sign -V fails when the signed file has changed"
+}
+sign_rejects_changed_file_body()
+{
+	atf_check -s exit:0 -o empty -e empty "${MPORT_SIGN}" -G -p k.pub -s k.sec
+	printf "index contents\n" >index.db.zst
+	atf_check -s exit:0 -o empty -e empty "${MPORT_SIGN}" -S -s k.sec -m index.db.zst
+	printf "tampered\n" >>index.db.zst
+	atf_check -s exit:1 -o empty -e match:"Signature verification failed" \
+		"${MPORT_SIGN}" -V -p k.pub -m index.db.zst
+}
+
+atf_test_case sign_keeps_existing_key
+sign_keeps_existing_key_head()
+{
+	atf_set "descr" "mport.sign -G does not overwrite an existing key"
+}
+sign_keeps_existing_key_body()
+{
+	atf_check -s exit:0 -o empty -e empty "${MPORT_SIGN}" -G -p k.pub -s k.sec
+	cp k.sec k.sec.orig
+	atf_check -s exit:1 -o empty -e match:"File exists" \
+		"${MPORT_SIGN}" -G -p k2.pub -s k.sec
+	atf_check -s exit:0 -o empty -e empty cmp k.sec k.sec.orig
+}
+
+atf_test_case sign_usage
+sign_usage_head()
+{
+	atf_set "descr" "mport.sign rejects missing or conflicting options"
+}
+sign_usage_body()
+{
+	atf_check -s exit:1 -o empty -e match:"usage: mport.sign" "${MPORT_SIGN}"
+	atf_check -s exit:1 -o empty -e match:"usage: mport.sign" "${MPORT_SIGN}" -S -m f
+	atf_check -s exit:1 -o empty -e match:"usage: mport.sign" "${MPORT_SIGN}" -G -S -p a -s b
+	atf_check -s exit:1 -o empty -e match:"usage: mport.sign" "${MPORT_SIGN}" -V -p a
+}
+
 atf_init_test_cases()
 {
 	srcdir=$(atf_get_srcdir)
@@ -860,12 +929,13 @@ atf_init_test_cases()
 	: "${MPORT_LIST:=${LIBEXEC_DIR}/mport.list/mport.list}"
 	: "${MPORT_MERGE:=${LIBEXEC_DIR}/mport.merge/mport.merge}"
 	: "${MPORT_QUERY:=${LIBEXEC_DIR}/mport.query/mport.query}"
+	: "${MPORT_SIGN:=${LIBEXEC_DIR}/mport.sign/mport.sign}"
 	: "${MPORT_UPDATE:=${LIBEXEC_DIR}/mport.update/mport.update}"
 	: "${MPORT_UPDEPENDS:=${LIBEXEC_DIR}/mport.updepends/mport.updepends}"
 	: "${MPORT_VERSION_CMP:=${LIBEXEC_DIR}/mport.version_cmp/mport.version_cmp}"
 	export MPORT_CHECK_FAKE MPORT_CHECK_FOR_OLDER MPORT_CREATE MPORT_DELETE MPORT_FETCH
 	export MPORT_INFO MPORT_INIT MPORT_INSTALL MPORT_LIST MPORT_MERGE
-	export MPORT_QUERY MPORT_UPDATE MPORT_UPDEPENDS MPORT_VERSION_CMP
+	export MPORT_QUERY MPORT_SIGN MPORT_UPDATE MPORT_UPDEPENDS MPORT_VERSION_CMP
 
 	atf_add_test_case version_cmp_orders_versions
 	atf_add_test_case version_cmp_requires_two_args
@@ -902,4 +972,8 @@ atf_init_test_cases()
 	atf_add_test_case merge_failure_keeps_existing_output
 	atf_add_test_case merge_rejects_linked_stub
 	atf_add_test_case merge_requires_inputs
+	atf_add_test_case sign_round_trip
+	atf_add_test_case sign_rejects_changed_file
+	atf_add_test_case sign_keeps_existing_key
+	atf_add_test_case sign_usage
 }

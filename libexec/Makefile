@@ -8,6 +8,7 @@ SUBDIR=	mport.check-fake \
 	mport.install \
 	mport.list \
 	mport.merge \
+	mport.sign \
 	mport.update \
 	mport.updepends \
 	mport.query \

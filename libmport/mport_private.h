@@ -323,6 +323,8 @@ int mport_set_errx(int, const char *, ...);
 	MPORT_INST_DIR "/" MPORT_INDEX_FILE_NAME MPORT_INDEX_COMPRESS_EXT
 #define MPORT_INDEX_FILE_HASH \
 	MPORT_INST_DIR "/" MPORT_INDEX_FILE_NAME MPORT_INDEX_COMPRESS_EXT ".sha256"
+#define MPORT_INDEX_FILE_SIG \
+	MPORT_INST_DIR "/" MPORT_INDEX_FILE_NAME MPORT_INDEX_COMPRESS_EXT ".sig"
 #define MPORT_FETCH_STAGING_DIR MPORT_INST_DIR "/downloads"
 
 #define MPORT_INSTALL_MEDIA_DIR "/packages"
@@ -393,6 +395,24 @@ int mport_script_run_child(mportInstance *, int, int *, int, const char *);
 #define MPORT_SETTING_TRIGGERS_DIR "triggers_dir"
 /* whitespace separated; the ports tree installs USES=trigger files into the second */
 #define MPORT_TRIGGERS_DIR_DEFAULT "/usr/share/mport/triggers /usr/local/share/pkg/triggers"
+/* yes: refuse an index with no signature or no trusted key to check it with */
+#define MPORT_SETTING_INDEX_SIGNATURE_REQUIRED "index_signature_required"
+
+/* Ed25519 index signing keys (signature.c); *.pub files in signify format */
+#define MPORT_KEYS_TRUSTED_DIR "/usr/share/keys/mport/trusted"
+#define MPORT_KEYS_REVOKED_DIR "/usr/share/keys/mport/revoked"
+
+int mport_sign_keygen(
+    /*@notnull@*/ const char *, /*@notnull@*/ const char *, /*@null@*/ const char *);
+int mport_sign_file(
+    /*@notnull@*/ const char *, /*@notnull@*/ const char *, /*@notnull@*/ const char *);
+int mport_sign_verify(
+    /*@notnull@*/ const char *, /*@notnull@*/ const char *, /*@notnull@*/ const char *);
+bool mport_sign_have_trusted_keys(/*@null@*/ const char *);
+int mport_sign_verify_trusted(/*@notnull@*/ const char *, /*@null@*/ const char *,
+    /*@notnull@*/ const char *, /*@notnull@*/ const char *);
+int mport_sign_check_index(/*@notnull@*/ mportInstance *, bool, /*@notnull@*/ const char *,
+    /*@null@*/ const char *, /*@notnull@*/ const char *, /*@notnull@*/ const char *);
 
 /* Binaries we use */
 #define MPORT_MTREE_BIN "/usr/sbin/mtree"

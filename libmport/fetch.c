@@ -45,6 +45,7 @@
 #define MPORT_FORCE_HTTP_ENV "MPORT_FORCE_HTTP"
 
 static int fetch(mportInstance *, const char *, const char *);
+static int fetch_file(mportInstance *, const char *, const char *, bool);
 static int fetch_bundle_to_dir(mportInstance *, const char *, const char *, const char *);
 static int fetch_to_file(mportInstance *, const char *, FILE *, bool);
 static int apply_force_http_url(/*@null@*/ char **);
@@ -53,6 +54,7 @@ static /*@only@*/ char *force_http_url(/*@null@*/ const char *);
 static bool is_valid_bundle_filename(const char *);
 static bool force_http_fetch_enabled(void);
 static bool url_is_https(const char *);
+static int check_index_signature(/*@notnull@*/ mportInstance *, /*@notnull@*/ const char *);
 static /*@null@*/ /*@only@*/ char *url_encode_query_value(/*@notnull@*/ const char *);
 
 static bool
@@ -134,6 +136,18 @@ mport_fetch_index(mportInstance *mport)
 					free(hash);
 					free(url);
 					url = NULL;
+					/* try the next mirror, not this one forever */
+					mirrorsPtr++;
+					continue;
+				} else if (check_index_signature(mport, url) != MPORT_OK) {
+					mport_call_msg_cb(mport,
+					    "Index signature failed verification: %s",
+					    mport_err_string());
+					mport_set_err(MPORT_OK, NULL);
+					free(hash);
+					free(url);
+					url = NULL;
+					mirrorsPtr++;
 					continue;
 				} else {
 					if (mport_decompress_zstd(MPORT_INDEX_FILE_COMPRESSED,
@@ -182,6 +196,39 @@ cleanup:
 	return result;
 }
 
+/*
+ * Fetch the signature published next to the index at indexUrl and check the
+ * downloaded index against it, before anything parses the index.  The
+ * signature is over the compressed file, the bytes that were downloaded.
+ * A stale signature from an earlier fetch is removed first, so it can never
+ * be taken for this index's.
+ */
+static int
+check_index_signature(mportInstance *mport, const char *indexUrl)
+{
+	char *sigUrl = NULL;
+	bool have_sig;
+
+	if (unlink(MPORT_INDEX_FILE_SIG) == -1 && errno != ENOENT)
+		RETURN_ERRORX(MPORT_ERR_FATAL, "Unable to remove %s: %s", MPORT_INDEX_FILE_SIG,
+		    strerror(errno));
+
+	if (asprintf(&sigUrl, "%s.sig", indexUrl) == -1)
+		RETURN_ERROR(MPORT_ERR_FATAL, "Out of memory.");
+
+	/* a hundred-odd bytes, and missing from mirrors that do not sign yet:
+	 * no progress meter, which a failed fetch would also leave open */
+	have_sig = fetch_file(mport, sigUrl, MPORT_INDEX_FILE_SIG, false) == MPORT_OK;
+	free(sigUrl);
+	if (!have_sig) {
+		(void)unlink(MPORT_INDEX_FILE_SIG);
+		mport_set_err(MPORT_OK, NULL);
+	}
+
+	return (mport_sign_check_index(mport, have_sig, MPORT_KEYS_TRUSTED_DIR,
+	    MPORT_KEYS_REVOKED_DIR, MPORT_INDEX_FILE_COMPRESSED, MPORT_INDEX_FILE_SIG));
+}
+
 /* mport_fetch_bootstrap_index(mportInstance *mport)
  *
  * Fetches the index for the bootstrap site. The index need
@@ -224,6 +271,11 @@ mport_fetch_bootstrap_index(mportInstance *mport)
 		if (hash == NULL || mport_verify_hash(MPORT_INDEX_FILE_COMPRESSED, hash) == 0) {
 			mport_call_msg_cb(mport, "Bootstrap index hash failed verification: %s\n",
 			    hash != NULL ? hash : "(null)");
+			result = MPORT_ERR_FATAL;
+		} else if (check_index_signature(mport, url) != MPORT_OK) {
+			mport_call_msg_cb(mport,
+			    "Bootstrap index signature failed verification: %s",
+			    mport_err_string());
 			result = MPORT_ERR_FATAL;
 		} else {
 			result = mport_decompress_zstd(
@@ -467,13 +519,20 @@ mport_fetch_cves(mportInstance *mport, char *cpe)
 static int
 fetch(mportInstance *mport, const char *url, const char *dest)
 {
+	return (fetch_file(mport, url, dest, true));
+}
+
+/* As fetch(), without a progress meter when progress is false. */
+static int
+fetch_file(mportInstance *mport, const char *url, const char *dest, bool progress)
+{
 	FILE *local = NULL;
 
 	if ((local = fopen(dest, "w")) == NULL) {
 		RETURN_ERRORX(MPORT_ERR_FATAL, "Unable to open %s: %s", dest, strerror(errno));
 	}
 
-	int result = fetch_to_file(mport, url, local, true);
+	int result = fetch_to_file(mport, url, local, progress);
 	if (fclose(local) == EOF && result == MPORT_OK)
 		result =
 		    SET_ERRORX(MPORT_ERR_FATAL, "Unable to close %s: %s", dest, strerror(errno));

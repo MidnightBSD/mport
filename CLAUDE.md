@@ -182,7 +182,7 @@ Shell programs (installed via `mportFILES`) drive the built binaries:
 | File | Covers |
 |------|--------|
 | `mport_create_test` | `mport.create` — package creation, bad `-E` date / `-o` path / `TMPDIR`, ABI-file release, duplicate plist entries, bundle write failure |
-| `mport_libexec_test` | `version_cmp`, `check_fake`, frontend arg checks, `init`/`update` bad chroot; `delete`/`install`/`merge` against a scratch tree |
+| `mport_libexec_test` | `version_cmp`, `check_fake`, frontend arg checks, `init`/`update` bad chroot; `delete`/`install`/`merge` against a scratch tree; `mport.sign` key/sign/verify |
 | `mport_cli_test` | `mport(8)` front end — usage, invalid global flag, bad chroot, global option ordering; registry-gated smoke test for the package-vector paths |
 | `mport_rescue_test` | The statically linked tools under `rescue/` — static link type and that each still runs without `libmport.so` |
 
@@ -201,6 +201,7 @@ C programs (`ATF_TESTS_C` in `tests/Makefile`) link against `libmport` directly:
 | `mport_pkgmeta_test` | Dependency sort, delete/autodir handling, query output |
 | `mport_precheck_test` | Pre-install file-conflict checks |
 | `mport_shlib_test` | Shared-library scanning, provides/requires tables |
+| `mport_signature_test` | Index signing: keygen, sign/verify, trusted/revoked key dirs, malformed signature files, `index_signature_required` policy |
 | `mport_trigger_test` | Trigger loading/validation, path matching, per-transaction and per-package execution, cleanup blocks, `triggers_enable`/`triggers_dir` settings, sandbox |
 | `mport_util_test` | `util.c`/`plist.c` helpers |
 | `mport_version_test` | Version comparison |
@@ -278,6 +279,7 @@ Key source files:
 | `lua.c` | Lua 5.4 bindings (`pkg.*` library, rootfd-relative io/os overrides) |
 | `lua_scripts.c` | Per-package Lua scripts shipped in a bundle; shared Lua state setup |
 | `triggers.c` | Package triggers (pkg-triggers(5) format): per-transaction and per-package phase triggers, cleanup blocks, capsicum sandbox |
+| `signature.c` | Ed25519 index signatures in signify(1) file format via libcrypto; keys in `/usr/share/keys/mport/{trusted,revoked}` |
 | `audit.c` | CVE audit via CPE identifiers |
 | `verify.c` | File checksum verification |
 | `version_cmp.c` | Package version comparison algorithm |
@@ -297,7 +299,7 @@ Single binary at `/usr/sbin/mport`. Entry point: `mport/mport.c`. Parses subcomm
 
 ### 3. `libexec/` — Backend Utilities
 
-14 focused executables installed to `/usr/libexec/`, each handling a discrete operation. They are invoked by the main CLI and link against `libmport`. Notable ones:
+15 focused executables installed to `/usr/libexec/`, each handling a discrete operation. They are invoked by the main CLI and link against `libmport`. Notable ones:
 
 - `mport.install` — installation primitives
 - `mport.delete` — package deletion
@@ -308,6 +310,7 @@ Single binary at `/usr/sbin/mport`. Entry point: `mport/mport.c`. Parses subcomm
 - `mport.query` / `mport.list` / `mport.info` — querying
 - `mport.version_cmp` — version comparison
 - `mport.updepends` — update dependency records
+- `mport.sign` — make index signing keys, sign and verify files (run on the package build host)
 
 ## External and Embedded Libraries
 
